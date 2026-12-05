@@ -596,6 +596,10 @@ extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_ren
         s.nativeFrame = false;
         mpv_cm0_present sink{[](const mpv_cm0_frame* f) {
             auto& s = *session;
+            // mpv may redraw the outgoing 720p frame while opening the hardware stream.
+            // Keep its two copy buffers free for the four capture buffers.
+            if (s.fullHd != FullHd::off && f->width <= 1280 && f->height <= 720)
+                return 0;
             s.nativeFrame = s.native->upload(*f,s.targetWidth,s.targetHeight);
             if (!s.nativeFrame && (f->width > 1280 || f->height > 720)) cm0::retryAt720p();
             return int(s.nativeFrame);

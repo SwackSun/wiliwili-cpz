@@ -256,6 +256,20 @@
          s->capture.height = v4l2_get_height(&cap_fmt);
          s->capture.width = v4l2_get_width(&cap_fmt);
          s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+@@ -737,3 +742,13 @@
++    /* vb2 can return success with a short queue under CMA pressure. */
++    if (s->bcm_nv12 && ctx == &s->capture && req.count < ctx->num_buffers) {
++        av_log(logger(ctx), AV_LOG_ERROR, "bcm2835 capture granted %u of %d buffers\n",
++               req.count, ctx->num_buffers);
++        /* No buffers have been mapped yet. Release the partial queue. */
++        req.count = 0;
++        ioctl(s->fd, VIDIOC_REQBUFS, &req);
++        return AVERROR(ENOMEM);
++    }
++
+     ctx->num_buffers = req.count;
+     ctx->buffers = av_mallocz(ctx->num_buffers * sizeof(V4L2Buffer));
+     if (!ctx->buffers) {
 --- a/libavcodec/v4l2_m2m.c
 +++ b/libavcodec/v4l2_m2m.c
 @@ -81,6 +81,9 @@

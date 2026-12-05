@@ -158,11 +158,13 @@
 +                                                 WILI_VIDEO_QUALITY_DEFAULT));
      if (!hasLoginInfo()) {
          // 用户未登录时跟随官方将默认清晰度设置到 360P
-@@ -784,5 +797,5 @@
+@@ -784,5 +797,7 @@
          brls::TextureCache::instance().cache.setCapacity(1);
  #else
 -        brls::TextureCache::instance().cache.setCapacity(getSettingItem(SettingItem::TEXTURE_CACHE_NUM, 200));
-+        brls::TextureCache::instance().cache.setCapacity(getSettingItem(SettingItem::TEXTURE_CACHE_NUM, 24));
++        // Borealis adds a desktop reserve of 400 textures to the configured count.
++        brls::LRUCache<std::string, size_t>::DEFAULT_CAPACITY = 0;
++        brls::TextureCache::instance().cache.setCapacity(std::max(1, getSettingItem(SettingItem::TEXTURE_CACHE_NUM, 24)));
  #endif
 
 @@ -905,11 +918,10 @@

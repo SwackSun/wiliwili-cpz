@@ -111,7 +111,7 @@
 +        videoUrlResult.quality = selected;
 
          // 找到当前清晰度下可用的视频
-@@ -686,10 +695,12 @@
+@@ -686,10 +695,14 @@
 
          // 给播放器设置链接
 -        this->video->setUrl(v.base_url, start, end, audios);
@@ -120,8 +120,10 @@
 -        for (const auto& backup_url : v.backup_url) {
 -            this->video->setBackupUrl(backup_url, start, end, audios);
 -        }
++        brls::Logger::info("Stream quality: preferred {} requested {} selected {} ({}x{})",
++            defaultQuality, currentOutputQuality(), v.id, v.width, v.height);
 +        auto options = VideoView::genExtraUrlParam(start, end, audios);
-+        if (v.id == cm0::maxVideoQuality) {
++        if (v.id == cm0::maxVideoQuality && (v.width > 1280 || v.height > 720)) {
 +            cm0::setFullHdStream(true);
 +            options += ",vd=h264_v4l2m2m,vd-lavc-o=\"bcm_nv12=1,num_capture_buffers=4,num_output_buffers=4\"";
 +        }
