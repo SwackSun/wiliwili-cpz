@@ -99,6 +99,7 @@ int runClient(int argc, char** argv, const std::string& bvid) {
         else if (arg == "-o") {
             auto* file = std::fopen(i + 1 < argc ? argv[++i] : "wiliwili-cpz.log", "w");
             if (!file) throw std::runtime_error("Cannot open log file");
+            std::setvbuf(file, nullptr, _IOLBF, 0);
             brls::Logger::setLogOutput(file);
         } else throw std::runtime_error("Unknown option: " + arg);
     }

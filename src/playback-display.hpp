@@ -22,6 +22,10 @@ struct RollingDanmaku {
 RollingDanmaku rollingDanmaku(NVGcontext* vg, float x, float y, float w, float h,
                             float lineHeight, bool smartMask);
 bool usingLcd();
+bool canPlayFullHd();
+void setFullHdStream(bool active);
+bool fullHdStream();
+bool retryAt720p();
 bool compactLayout();
 void setClientDisplayLayout(bool lcd);
 void refreshVideoLayout(brls::View& video, bool lcd);

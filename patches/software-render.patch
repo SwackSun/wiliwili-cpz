@@ -1,6 +1,6 @@
 --- mpv_core.cpp
 +++ mpv_core.cpp
-@@ -2,4 +2,13 @@
+@@ -2,4 +2,15 @@
  // Created by fang on 2022/8/12.
  //
 +
@@ -10,34 +10,38 @@
 +
 +namespace {
 +std::optional<bool> displayResume;
++static bool replacingFile = false;
++bool resumeSteppedHdFrame = false;
 +}
 +void cm0::setDisplayResume(bool playing) { displayResume = playing; }
 
  #include <cstdlib>
-@@ -265,2 +274,3 @@
+@@ -264,4 +275,5 @@
+
  MPVCore::MPVCore() {
 +    rect = {0, 0, 0, 0}; // Allocate the software texture when the player view has a size.
  #if defined(MPV_BUNDLE_DLL)
-@@ -332,5 +342,5 @@
+     HMODULE hMpv = ::LoadLibraryW(L"libmpv-2.dll");
+@@ -332,5 +344,5 @@
          mpvSetOptionString(mpv, "vd-lavc-fast", "yes");
          if (mpvClientApiVersion() >= MPV_MAKE_VERSION(2, 2)) {
 -            mpvSetOptionString(mpv, "profile", "fast");
 +            mpvSetOptionString(mpv, "profile", "fast,sw-fast");
          } else {
              mpvSetOptionString(mpv, "scale", "bilinear");
-@@ -532,4 +542,5 @@
+@@ -532,4 +544,5 @@
      brls::Application::getExitEvent()->subscribe([]() { disableDimming(false); });
 
 +    cm0::attachPlayer(mpv, MPVCore::LOW_QUALITY);
      this->initializeVideo();
  }
-@@ -542,4 +553,5 @@
+@@ -542,4 +555,5 @@
 
  void MPVCore::clean() {
 +    cm0::attachPlayer(nullptr, false);
      check_error(mpvCommandString(this->mpv, "quit"));
 
-@@ -693,6 +705,13 @@
+@@ -693,6 +707,13 @@
      const static int mpvImageFlags = 0;
  #endif
 -    int drawWidth  = rect.getWidth() * brls::Application::windowScale;
@@ -53,28 +57,45 @@
 +    int drawHeight = rect.getHeight() * scale;
      if (drawWidth == 0 || drawHeight == 0) return;
      int frameSize = drawWidth * drawHeight;
-@@ -705,5 +724,5 @@
+@@ -705,5 +726,5 @@
 
      if (pixels == nullptr) {
 -        pixels             = malloc(frameSize * PIXCEL_SIZE);
 +        pixels             = calloc(frameSize, PIXCEL_SIZE);
          mpv_params[3].data = pixels;
      }
-@@ -789,4 +808,5 @@
+@@ -789,4 +810,5 @@
 
      auto *vg = brls::Application::getNVGContext();
 +    if (cm0::drawVideoPlane(vg, rect.getMinX(), rect.getMinY(), rect.getWidth(), rect.getHeight(), alpha)) return;
      nvgUpdateImage(vg, nvg_image, (const unsigned char *)pixels);
 
-@@ -923,4 +943,16 @@
+@@ -895,7 +917,7 @@
+ std::string MPVCore::getCacheSpeed() const {
+     if (cache_speed >> 20 > 0) {
+-        return fmt::format("{:.2f} MB/s", (cache_speed >> 10) / 1024.0f);
++        return fmt::format("{:.2f} MiB/s", cache_speed / 1048576.0);
+     } else if (cache_speed >> 10 > 0) {
+-        return fmt::format("{:.2f} KB/s", cache_speed / 1024.0f);
++        return fmt::format("{:.2f} KiB/s", cache_speed / 1024.0);
+     } else {
+         return fmt::format("{} B/s", cache_speed);
+@@ -923,5 +945,25 @@
                  }
              } break;
 +            case MPV_EVENT_VIDEO_RECONFIG: {
++                // A filter or output switch can still deliver reconfig events for the outgoing file.
++                if (replacingFile) break;
 +                // Live and legacy streams do not declare pixel dimensions in their URL response.
 +                int64_t w = 0, h = 0;
++                double fps = 0;
++                mpv_get_property(mpv, "container-fps", MPV_FORMAT_DOUBLE, &fps);
++                const bool fullHd = cm0::fullHdStream();
 +                if (mpv_get_property(mpv, "video-dec-params/w", MPV_FORMAT_INT64, &w) == 0 &&
 +                    mpv_get_property(mpv, "video-dec-params/h", MPV_FORMAT_INT64, &h) == 0 &&
-+                    (std::min(w,h) > 720 || std::max(w,h) > 1280)) {
++                    (fullHd ? (w > 1920 || h > 1080 || fps > 30.05) :
++                              (std::min(w,h) > 720 || std::max(w,h) > 1280))) {
++                    if (cm0::retryAt720p()) break;
 +                    stop();
 +                    mpv_error_code = MPV_ERROR_UNSUPPORTED;
 +                    mpvCoreEvent.fire(MpvEventEnum::MPV_FILE_ERROR);
@@ -82,31 +103,69 @@
 +                break;
 +            }
              case MPV_EVENT_FILE_LOADED:
++                replacingFile = false;
                  brls::Logger::info("========> MPV_EVENT_FILE_LOADED");
-@@ -933,5 +965,5 @@
+                 // event 8: 文件预加载结束，准备解码
+@@ -933,5 +975,5 @@
                  command_async("playlist-clear");
 
 -                if (AUTO_PLAY) {
 +                if (displayResume.value_or(AUTO_PLAY)) {
                      mpvCoreEvent.fire(MpvEventEnum::MPV_RESUME);
                      this->resume();
-@@ -939,5 +971,9 @@
+@@ -939,5 +981,12 @@
                      mpvCoreEvent.fire(MpvEventEnum::MPV_PAUSE);
                      this->pause();
 +                    // Present one frame of the replacement stream, then let mpv remain paused.
-+                    if (displayResume.has_value()) command_async("frame-step");
++                    if (displayResume.has_value()) {
++                        resumeSteppedHdFrame = cm0::fullHdStream();
++                        command_async("frame-step");
++                    }
                  }
 +                if (displayResume.has_value()) malloc_trim(0);
 +                displayResume.reset();
                  break;
              case MPV_EVENT_START_FILE:
-@@ -1171,4 +1207,5 @@
+@@ -963,4 +1012,5 @@
+                 auto node     = (mpv_event_end_file *)event->data;
+                 if (node->reason == MPV_END_FILE_REASON_ERROR) {
++                    if (node->error == MPV_ERROR_VO_INIT_FAILED && cm0::retryAt720p()) break;
+                     mpv_error_code = node->error;
+                     brls::Logger::error("========> MPV ERROR: {}", mpvErrorString(node->error));
+@@ -1156,4 +1206,6 @@
+ void MPVCore::reset() {
+     brls::Logger::debug("MPVCore::reset");
++    resumeSteppedHdFrame = false;
++    cm0::setFullHdStream(false);
+     mpvCoreEvent.fire(MpvEventEnum::RESET);
+     this->percent_pos    = 0;
+@@ -1171,4 +1223,9 @@
 
  void MPVCore::setUrl(const std::string &url, const std::string &extra, const std::string &method) {
-+    if (method == "replace") displayResume.reset();
++    if (method == "replace") {
++        resumeSteppedHdFrame = false;
++        replacingFile = true;
++        displayResume.reset();
++    }
      brls::Logger::debug("{} Url: {}, extra: {}", method, url, extra);
      if (extra.empty()) {
-@@ -1245,7 +1282,9 @@
+@@ -1197,5 +1254,14 @@
+ int64_t MPVCore::getVolume() const { return this->volume; }
+
+-void MPVCore::resume() { command_async("set", "pause", "no"); }
++void MPVCore::resume() {
++    // A single stepped capture frame can leave the hardware queue waiting for input.
++    // Restart decoding from the displayed position once when resuming this replacement.
++    if (resumeSteppedHdFrame) {
++        resumeSteppedHdFrame = false;
++        brls::Logger::info("Resuming stepped HDMI frame");
++        command_async("seek", "0", "relative+exact");
++    }
++    command_async("set", "pause", "no");
++}
+
+ void MPVCore::pause() { command_async("set", "pause", "yes"); }
+@@ -1245,7 +1310,9 @@
 
  void MPVCore::setMirror(bool value) {
 +    const bool wasMirrored = MPVCore::VIDEO_MIRROR;

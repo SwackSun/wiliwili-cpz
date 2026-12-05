@@ -15,6 +15,7 @@ constexpr size_t probeBytes = 128 * 1024;
 struct Probe {
     CURL* easy = nullptr;
     size_t received = 0, index = 0;
+    int redirects = 0;
     std::string url;
 };
 size_t countBytes(char*, size_t size, size_t count, void* userdata) {
@@ -65,7 +66,7 @@ void selectEndpoint(bilibili::DashMedia& media) {
         curl_easy_setopt(p.easy, CURLOPT_REFERER, "https://www.bilibili.com/");
         curl_easy_setopt(p.easy, CURLOPT_USERAGENT, "Mozilla/5.0");
         curl_easy_setopt(p.easy, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(p.easy, CURLOPT_TIMEOUT_MS, 1500L);
+        curl_easy_setopt(p.easy, CURLOPT_TIMEOUT_MS, 4000L);
         curl_easy_setopt(p.easy, CURLOPT_PRIVATE, &p);
         curl_easy_setopt(p.easy, CURLOPT_WRITEFUNCTION, countBytes);
         curl_easy_setopt(p.easy, CURLOPT_WRITEDATA, &p);
@@ -75,7 +76,7 @@ void selectEndpoint(bilibili::DashMedia& media) {
     }
     int running = 0;
     Probe* winner = nullptr;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
     if (used > 1)
         do {
             if (curl_multi_perform(multi, &running) != CURLM_OK)
@@ -88,7 +89,19 @@ void selectEndpoint(bilibili::DashMedia& media) {
                 long code = 0;
                 curl_easy_getinfo(done->easy_handle, CURLINFO_PRIVATE, &p);
                 curl_easy_getinfo(done->easy_handle, CURLINFO_RESPONSE_CODE, &code);
-                if (code == 206 && p && p->received == probeBytes) {
+                if (!p) continue;
+                if (code >= 300 && code < 400 && p->redirects < 2) {
+                    char* location = nullptr;
+                    curl_easy_getinfo(p->easy, CURLINFO_REDIRECT_URL, &location);
+                    auto next = location ? mediaHttps(location) : std::string{};
+                    if (next.empty()) continue;
+                    curl_multi_remove_handle(multi, p->easy);
+                    ++p->redirects;
+                    p->received = 0;
+                    p->url = std::move(next);
+                    curl_easy_setopt(p->easy, CURLOPT_URL, p->url.c_str());
+                    if (curl_multi_add_handle(multi, p->easy) == CURLM_OK) ++running;
+                } else if (code == 206 && p->received == probeBytes) {
                     winner = p;
                     break;
                 }
@@ -96,6 +109,15 @@ void selectEndpoint(bilibili::DashMedia& media) {
             if (winner || !running || std::chrono::steady_clock::now() >= deadline)
                 break;
         } while (curl_multi_poll(multi, nullptr, 0, 50, nullptr) == CURLM_OK);
+    // A slow connection may deliver useful bytes without finishing the range.
+    if (!winner && used > 1) {
+        for (auto& p : probes) {
+            long code = 0;
+            if (p.easy) curl_easy_getinfo(p.easy, CURLINFO_RESPONSE_CODE, &code);
+            if (code == 206 && p.received && (!winner || p.received > winner->received))
+                winner = &p;
+        }
+    }
     if (winner) {
         if (winner->index) std::swap(media.base_url, media.backup_url[winner->index - 1]);
         std::clog << "video CDN probe selected server entry " << winner->index + 1 << '\n';

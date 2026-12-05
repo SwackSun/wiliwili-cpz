@@ -1,0 +1,21 @@
+--- a/include/mpv/cm0_frame.h
++++ b/include/mpv/cm0_frame.h
+@@ -10,6 +10,7 @@
+     int nv12, bt709, full_range;
+     uint8_t *const *planes;
+     const int *stride;
++    struct AVBufferRef *buffer; // Borrowed decoder storage for DRM PRIME import.
+     int src[4], dst[4]; // x0,y0,x1,y1 in video and SW target pixels
+ };
+ struct mpv_cm0_present {
+--- a/video/out/libmpv_sw.c
++++ b/video/out/libmpv_sw.c
+@@ -117,7 +117,7 @@
+             .width = video->w, .height = video->h, .nv12 = video->imgfmt == IMGFMT_NV12,
+             .bt709 = video->params.repr.sys == PL_COLOR_SYSTEM_BT_709,
+             .full_range = video->params.repr.levels == PL_COLOR_LEVELS_FULL,
+-            .planes = video->planes, .stride = video->stride,
++            .planes = video->planes, .stride = video->stride, .buffer = video->bufs[0],
+             .src = {p->src_rc.x0, p->src_rc.y0, p->src_rc.x1, p->src_rc.y1},
+             .dst = {p->dst_rc.x0, p->dst_rc.y0, p->dst_rc.x1, p->dst_rc.y1},
+         };

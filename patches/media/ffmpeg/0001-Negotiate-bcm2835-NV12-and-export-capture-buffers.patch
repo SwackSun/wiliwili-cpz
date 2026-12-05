@@ -1,0 +1,270 @@
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -33,6 +33,59 @@
+ #include "v4l2_context.h"
+ #include "v4l2_m2m.h"
+ #include "v4l2_fmt.h"
++#include <poll.h>
++#include "libavutil/time.h"
++
++/* Report confirmed device failures separately from empty network caches. */
++static atomic_uint bcm_decoder_errors;
++unsigned avpriv_bcm_decoder_errors(void);
++unsigned avpriv_bcm_decoder_errors(void)
++{
++    return atomic_load_explicit(&bcm_decoder_errors, memory_order_relaxed);
++}
++
++void ff_v4l2_bcm_decoder_failed(void)
++{
++    atomic_fetch_add_explicit(&bcm_decoder_errors, 1, memory_order_relaxed);
++}
++
++/* bcm2835-codec signals the visible dimensions after parsing the SPS. */
++static int bcm_capture_format(V4L2m2mContext *s)
++{
++    V4L2Context *cap = &s->capture;
++    struct pollfd pfd = { .fd = s->fd, .events = POLLPRI };
++    struct v4l2_event event;
++    struct v4l2_selection crop = {
++        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        .target = V4L2_SEL_TGT_COMPOSE,
++    };
++    int ret;
++    if (!s->capture_deadline)
++        s->capture_deadline = av_gettime_relative() + 3000000;
++    ret = poll(&pfd, 1, 20);
++    if (ret < 0 && errno != EINTR)
++        return AVERROR(errno);
++    if (ret <= 0 || !(pfd.revents & POLLPRI))
++        return av_gettime_relative() >= s->capture_deadline ? AVERROR(ETIMEDOUT) : AVERROR(EAGAIN);
++    if (ioctl(s->fd, VIDIOC_DQEVENT, &event) < 0)
++        return AVERROR(errno);
++    if (event.type != V4L2_EVENT_SOURCE_CHANGE)
++        return AVERROR_INVALIDDATA;
++    if (ioctl(s->fd, VIDIOC_G_FMT, &cap->format) < 0)
++        return AVERROR(errno);
++    cap->format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
++    if (ioctl(s->fd, VIDIOC_S_FMT, &cap->format) < 0 ||
++        ioctl(s->fd, VIDIOC_G_SELECTION, &crop) < 0)
++        return AVERROR(errno);
++    if (cap->format.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_NV12 ||
++        crop.r.left || crop.r.top || !crop.r.width || !crop.r.height ||
++        crop.r.width > 1920 || crop.r.height > 1080 ||
++        crop.r.width > cap->format.fmt.pix_mp.width || crop.r.height > cap->format.fmt.pix_mp.height)
++        return AVERROR_INVALIDDATA;
++    cap->width = crop.r.width;
++    cap->height = crop.r.height;
++    return 0;
++}
+
+ static int v4l2_try_start(AVCodecContext *avctx)
+ {
+@@ -54,6 +107,12 @@
+     if (capture->streamon)
+         return 0;
+
++    if (s->bcm_nv12) {
++        ret = bcm_capture_format(s);
++        if (ret < 0)
++            return ret;
++    }
++
+     /* 2. get the capture format */
+     capture->format.type = capture->type;
+     ret = ioctl(s->fd, VIDIOC_G_FMT, &capture->format);
+@@ -70,7 +129,7 @@
+     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+     selection.r.height = avctx->coded_height;
+     selection.r.width = avctx->coded_width;
+-    ret = ioctl(s->fd, VIDIOC_S_SELECTION, &selection);
++    ret = s->bcm_nv12 ? -1 : ioctl(s->fd, VIDIOC_S_SELECTION, &selection);
+     if (!ret) {
+         ret = ioctl(s->fd, VIDIOC_G_SELECTION, &selection);
+         if (ret) {
+@@ -143,6 +202,8 @@
+     if (!s->buf_pkt.size) {
+         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
+         if (ret < 0) {
++            if (ret == AVERROR(EAGAIN) && s->bcm_nv12 && !capture->streamon)
++                return ret;
+             if (ret == AVERROR(EAGAIN))
+                 return ff_v4l2_context_dequeue_frame(capture, frame, 0);
+             else if (ret != AVERROR_EOF)
+@@ -163,6 +224,11 @@
+
+     if (!s->draining) {
+         ret = v4l2_try_start(avctx);
++        if (s->bcm_nv12 && ret < 0) {
++            if (ret != AVERROR(EAGAIN))
++                ff_v4l2_bcm_decoder_failed();
++            return ret;
++        }
+         if (ret) {
+             /* cant recover */
+             if (ret != AVERROR(ENOMEM))
+@@ -172,8 +238,17 @@
+     }
+
+ dequeue:
++    if (s->bcm_nv12 && !s->draining) {
++        /* Feed available input buffers before waiting for a reordered picture. */
++        for (int i = 0; i < output->num_buffers; i++)
++            if (output->buffers[i].status == V4L2BUF_AVAILABLE)
++                return ff_v4l2_context_dequeue_frame(capture, frame, 0);
++        return ff_v4l2_context_dequeue_frame(capture, frame, 100);
++    }
+     return ff_v4l2_context_dequeue_frame(capture, frame, -1);
+ fail:
++    if (s->bcm_nv12 && ret < 0)
++        ff_v4l2_bcm_decoder_failed();
+     av_packet_unref(&s->buf_pkt);
+     return ret;
+ }
+@@ -199,6 +274,15 @@
+     output->height = capture->height = avctx->coded_height;
+     output->width = capture->width = avctx->coded_width;
+
++    if (priv->bcm_nv12) {
++        if (avctx->codec_id != AV_CODEC_ID_H264)
++            return AVERROR(EINVAL);
++        /* A placeholder ensures bcm2835-codec sends the initial source change. */
++        output->height = capture->height = 32;
++        output->width = capture->width = 32;
++        s->bcm_nv12 = 1;
++    }
++
+     output->av_codec_id = avctx->codec_id;
+     output->av_pix_fmt  = AV_PIX_FMT_NONE;
+
+@@ -208,11 +292,16 @@
+     s->avctx = avctx;
+     ret = ff_v4l2_m2m_codec_init(priv);
+     if (ret) {
++        if (priv->bcm_nv12)
++            ff_v4l2_bcm_decoder_failed();
+         av_log(avctx, AV_LOG_ERROR, "can't configure decoder\n");
+         return ret;
+     }
+
+-    return v4l2_prepare_decoder(s);
++    ret = v4l2_prepare_decoder(s);
++    if (priv->bcm_nv12 && ret < 0)
++        ff_v4l2_bcm_decoder_failed();
++    return ret;
+ }
+
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+@@ -225,6 +314,8 @@
+
+ static const AVOption options[] = {
+     V4L_M2M_DEFAULT_OPTS,
++    { "bcm_nv12", "Negotiate bcm2835 H.264 NV12 capture after source change",
++        OFFSET(bcm_nv12), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },
+     { "num_capture_buffers", "Number of buffers in the capture context",
+         OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 20}, 2, INT_MAX, FLAGS },
+     { NULL},
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -21,6 +21,7 @@
+  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+  */
+
++#define _GNU_SOURCE
+ #include <linux/videodev2.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -29,6 +30,7 @@
+ #include <poll.h>
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/pixdesc.h"
++#include "libavutil/buffer_internal.h"
+ #include "v4l2_context.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_m2m.h"
+@@ -231,6 +233,28 @@
+
+         av_buffer_unref(&avbuf->context_ref);
+     }
++}
++
++/* Private to the matching board player and FFmpeg build. The caller holds ref
++ * until scanout completes and owns the returned descriptor. */
++int avpriv_bcm_export_nv12(const AVBufferRef *ref);
++int avpriv_bcm_export_nv12(const AVBufferRef *ref)
++{
++    V4L2Buffer *buf;
++    struct v4l2_exportbuffer exp = {
++        .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
++        .flags = O_CLOEXEC,
++    };
++    if (!ref || ref->buffer->free != v4l2_free_buffer)
++        return AVERROR(EINVAL);
++    buf = av_buffer_get_opaque(ref);
++    if (buf->num_planes != 1 || buf->context->type != exp.type ||
++        buf->context->av_pix_fmt != AV_PIX_FMT_NV12 || buf->planes[0].data_offset)
++        return AVERROR(EINVAL);
++    exp.index = buf->buf.index;
++    if (ioctl(buf_to_m2mctx(buf)->fd, VIDIOC_EXPBUF, &exp) < 0)
++        return AVERROR(errno);
++    return exp.fd;
+ }
+
+ static int v4l2_buf_increase_ref(V4L2Buffer *in)
+@@ -479,6 +503,8 @@
+ {
+     int ret;
+
++    if (buf_to_m2mctx(out)->bcm_nv12 && pkt->size > out->plane_info[0].length)
++        return AVERROR(EMSGSIZE);
+     ret = v4l2_bufref_to_buf(out, 0, pkt->data, pkt->size, 0);
+     if (ret)
+         return ret;
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -53,6 +53,8 @@
+     sem_t refsync;
+     atomic_uint refcount;
+     int reinit;
++    int bcm_nv12;
++    int64_t capture_deadline;
+
+     /* null frame/packet received */
+     int draining;
+@@ -76,7 +78,10 @@
+
+     int num_output_buffers;
+     int num_capture_buffers;
++    int bcm_nv12;
+ } V4L2m2mPriv;
++
++void ff_v4l2_bcm_decoder_failed(void);
+
+ /**
+  * Allocate a new context and references for a V4L2 M2M instance.
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -201,6 +201,11 @@
+     }
+
+     if (v4l2_resolution_changed(&s->capture, &cap_fmt)) {
++        /* Reopen through the player instead of waiting on a buffer held by KMS. */
++        if (s->bcm_nv12) {
++            ff_v4l2_bcm_decoder_failed();
++            return AVERROR_INPUT_CHANGED;
++        }
+         s->capture.height = v4l2_get_height(&cap_fmt);
+         s->capture.width = v4l2_get_width(&cap_fmt);
+         s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -81,6 +81,9 @@
+                      v4l2_mplane_video(&cap) ? "mplane" :
+                      v4l2_splane_video(&cap) ? "splane" : "unknown");
+
++    if (s->bcm_nv12 && strcmp((const char *)cap.card, "bcm2835-codec-decode"))
++        return AVERROR(ENODEV);
++
+     if (v4l2_mplane_video(&cap)) {
+         s->capture.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+         s->output.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;

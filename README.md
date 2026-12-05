@@ -35,7 +35,9 @@ tar -xzf "$archive" --strip-components=1 -C vendor/sources/buildroot &&
 
 The wiliwili application and CardputerZero board integration use GPLv3. The application patches and adapted entry point are based on xfangfang's v1.6.0 sources. The port modifies playback, display selection, keyboard input and account handling. [Application license](LICENSE)
 
-The media patch applies to mpv 0.40.0. Its new frame header carries an LGPL-2.1-or-later notice. The patched public render header carries the mpv developers' ISC notice. The mpv source archive identifies the terms for the renderer and build files. [mpv copyright and license texts](LICENSES/mpv-0.40.0/)
+The FFmpeg 6.1.5 patch adds bcm2835 H.264 capture negotiation and DMA-BUF export. [FFmpeg notices](LICENSES/ffmpeg-6.1.5/)
+
+The player patches apply to mpv 0.40.0. Its new frame header carries an LGPL-2.1-or-later notice. The patched public render header carries the mpv developers' ISC notice. The mpv source archive identifies the terms for the renderer and build files. [mpv copyright and license texts](LICENSES/mpv-0.40.0/)
 
 Live chat uses libcurl's WSS client. The CardputerZero build omits DLNA casting, Mongoose, libpdr, and the Xbox and PlayStation controller fonts. Existing controller theme settings fall back to keyboard hints. A user-provided `icon.ttf` can still override them. Device and release builds both use the SVGs and resized PNGs from the pinned upstream revision. [Resource notices](assets/NOTICE.md) · [libcurl license](https://curl.se/docs/copyright.html)
 

@@ -39,12 +39,12 @@ if [[ -x "$sdk/host/bin/cmake" ]]; then
     brmake+=(BR2_CMAKE="$sdk/host/bin/cmake")
 fi
 # Buildroot does not invalidate an already-patched package when local patches change.
-mpv_patch_id=$(sha256sum "$here"/patches/media/mpv/*.patch | sha256sum)
-if [[ $(cat "$out/.mpv-patch-id" 2>/dev/null || true) != "$mpv_patch_id" ]]; then
-    "${brmake[@]}" mpv-dirclean
+media_patch_id=$(sha256sum "$here"/patches/media/{ffmpeg,mpv}/*.patch | sha256sum)
+if [[ $(cat "$out/.media-patch-id" 2>/dev/null || true) != "$media_patch_id" ]]; then
+    "${brmake[@]}" mpv-dirclean ffmpeg-dirclean
 fi
 "${brmake[@]}" "${packages[@]}"
-printf '%s\n' "$mpv_patch_id" >"$out/.mpv-patch-id"
+printf '%s\n' "$media_patch_id" >"$out/.media-patch-id"
 
 # Keep notices and matching source archives for the media build, including indirect target dependencies.
 if [[ ! -f "$out/legal-info/manifest.csv" ]]; then

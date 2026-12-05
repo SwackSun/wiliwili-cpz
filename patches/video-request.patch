@@ -21,10 +21,10 @@
 +    void requestSeasonVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo = true, bool refreshStreamOnly = false);
 
      /// 获取投屏地址
-@@ -138,5 +138,29 @@
+@@ -138,5 +138,32 @@
      static inline int portraitQualityMax = 128;
 
-+    void refreshOutputQuality(bool season);
++    void refreshOutputQuality(bool season, bool decoderFailed = false);
 +    bool mediaListReady(bool season) const {
 +        if (season) return !episodeList.empty() && episodeResult.id != 0;
 +        return !videoDetailResult.pages.empty() && videoDetailPage.page > 0 &&
@@ -45,8 +45,11 @@
 +    }
 +
  protected:
++    int currentOutputQuality() const;
++    bool fullHdUnavailable = false;
 +    uint64_t loadedStreamCid = 0;
 +    uint64_t streamRequestId = 0;
++    uint64_t pageDetailRequestId = 0;
 +    int requestedStreamQuality = 0;
 +    bool switchingDisplayStream = false;
      bilibili::VideoDetailResult videoDetailResult;       //  视频数据

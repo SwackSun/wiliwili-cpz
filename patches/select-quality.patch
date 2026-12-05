@@ -11,7 +11,7 @@
      if (!this->videoUrlResult.dash.video.empty()) {
          // dash格式的视频无需重复请求视频链接，这里简单的设置清晰度即可
 -        videoUrlResult.quality = BasePlayerActivity::defaultQuality;
-+        videoUrlResult.quality = cm0::outputVideoQuality(defaultQuality, cm0::usingLcd());
++        videoUrlResult.quality = currentOutputQuality();
          this->onVideoPlayUrl(videoUrlResult);
          return;
 @@ -464,8 +466,12 @@
@@ -29,17 +29,34 @@
 +            int code = choices[selected];
  #ifdef __PSV__
              if (code > 64) {
-@@ -482,7 +488,7 @@
+@@ -473,16 +479,18 @@
              }
+ #endif
++            // 如果未登录选择了大于等于480P清晰度的视频
++            if (ProgramConfig::instance().getCSRF().empty() && code >= 32) {
++                brls::Logger::info("Rejected guest quality QN {}", code);
++                DialogHelper::showDialog("wiliwili/home/common/no_login"_i18n);
++                return;
++            }
++
+             BasePlayerActivity::defaultQuality = code;
+             ProgramConfig::instance().setSettingItem(SettingItem::VIDEO_QUALITY, code);
 
+-            // 如果未登录选择了大于等于480P清晰度的视频
+-            if (ProgramConfig::instance().getCSRF().empty() && defaultQuality >= 32) {
+-                DialogHelper::showDialog("wiliwili/home/common/no_login"_i18n);
+-                return;
+-            }
+-
 -            this->updateVideoLink();
++            fullHdUnavailable = false;
 +            refreshOutputQuality(dynamic_cast<PlayerSeasonActivity*>(this) != nullptr);
          },
 -        getQualityIndex());
 +        selectedIndex);
      auto* recycler = dropdown->getRecyclingList();
      recycler->registerCell("Cell", []() { return new QualityCell(); });
-@@ -535,5 +541,11 @@
+@@ -535,5 +542,11 @@
 
      // 获取预设的跳转位置
 -    int start    = this->getProgress();
@@ -52,14 +69,19 @@
 +    if (resumeHere) this->setProgress(start);
      int end      = -1;
      int clipOpen = result.clipOpen, clipEnd = result.clipEnd;
-@@ -567,5 +579,5 @@
+@@ -567,5 +580,5 @@
 
      // 当要跳转的进度距离尾部只有 5s，就重新播放
 -    if (start > 0 && abs(time_sec - start) <= 5) start = 0;
 +    if (!resumeHere && start > 0 && abs(time_sec - start) <= 5) start = 0;
 
      // 跳过片头片尾
-@@ -598,19 +610,14 @@
+@@ -594,23 +607,19 @@
+     }
+
++    cm0::setFullHdStream(false);
+     if (!result.dash.video.empty()) {
+         // dash
          brls::Logger::debug("Video type: dash");
 
 -        // 找到当前可用的清晰度
@@ -89,14 +111,33 @@
 +        videoUrlResult.quality = selected;
 
          // 找到当前清晰度下可用的视频
-@@ -709,4 +716,6 @@
+@@ -686,10 +695,12 @@
+
+         // 给播放器设置链接
+-        this->video->setUrl(v.base_url, start, end, audios);
+-
+-        // 设置备份视频链接
+-        for (const auto& backup_url : v.backup_url) {
+-            this->video->setBackupUrl(backup_url, start, end, audios);
+-        }
++        auto options = VideoView::genExtraUrlParam(start, end, audios);
++        if (v.id == cm0::maxVideoQuality) {
++            cm0::setFullHdStream(true);
++            options += ",vd=h264_v4l2m2m,vd-lavc-o=\"bcm_nv12=1,num_capture_buffers=4,num_output_buffers=4\"";
++        }
++        mpv.setUrl(v.base_url, options);
++        for (const auto& backup : v.backup_url)
++            mpv.setBackupUrl(backup, options);
+     } else {
+         // flv
+@@ -709,4 +720,6 @@
      }
 
 +    if (resumeHere) cm0::setDisplayResume(playing);
 +
      // 设置mpv事件
      // 1.更新清晰度
-@@ -728,5 +737,5 @@
+@@ -728,5 +741,5 @@
 
      // 根据配置决定是否自动全屏
 -    if (ProgramConfig::instance().getBoolOption(SettingItem::PLAYER_AUTO_FULLSCREEN) &&

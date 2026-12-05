@@ -4,11 +4,11 @@
 #include <algorithm>
 
 namespace cm0 {
-// Ordinary 720p is QN 64. The live service uses a separate tier numbering scheme.
-constexpr int maxVideoQuality = 64;
+// On-demand tiers. Live streams use separate quality identifiers.
+constexpr int maxVideoQuality = 80;
 
-inline int outputVideoQuality(int preferred, bool lcd) {
-    return std::min(preferred, lcd ? 16 : maxVideoQuality);
+inline int outputVideoQuality(int preferred, bool lcd, bool fullHd = true) {
+    return std::min(preferred, lcd ? 16 : (fullHd ? maxVideoQuality : 64));
 }
 
 inline void limitVideoQuality(bilibili::VideoUrlResult& result, int requested = maxVideoQuality) {
@@ -16,12 +16,15 @@ inline void limitVideoQuality(bilibili::VideoUrlResult& result, int requested = 
     const int shortSideLimit = requested <= 16 ? 360 : 720;
     auto& streams = result.dash.video;
     streams.erase(std::remove_if(streams.begin(), streams.end(), [requested, shortSideLimit](const auto& s) {
+        if (s.id == maxVideoQuality)
+            return requested < s.id || s.codecid != 7 || s.width < s.height ||
+                   s.height <= 0 || s.height > 1080 || s.width > 1920;
         const int shortSide = std::min(s.width, s.height);
         return s.id <= 0 || s.id > requested || shortSide <= 0 || shortSide > shortSideLimit || std::max(s.width, s.height) > 1280;
     }), streams.end());
 
     // Legacy URLs have no dimensions. Only their reported quality identifies the tier.
-    if (result.quality <= 0 || result.quality > requested) result.durl.clear();
+    if (result.quality <= 0 || result.quality > std::min(requested, 64)) result.durl.clear();
     result.quality = std::min(result.quality, requested);
     auto& ids = result.accept_quality;
     auto& labels = result.accept_description;

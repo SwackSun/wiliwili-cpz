@@ -8,11 +8,17 @@
 +#include "video-cdn.hpp"
 
  /// 请求视频数据
-@@ -262,28 +265,59 @@
+@@ -262,28 +265,70 @@
  }
 
-+void VideoDetail::refreshOutputQuality(bool season) {
-+    if (!streamRequestId || requestedStreamQuality == cm0::outputVideoQuality(defaultQuality, cm0::usingLcd())) return;
++int VideoDetail::currentOutputQuality() const {
++    return cm0::outputVideoQuality(defaultQuality, cm0::usingLcd(),
++        !fullHdUnavailable && BILI::FNVAL != "0" && cm0::canPlayFullHd());
++}
++
++void VideoDetail::refreshOutputQuality(bool season, bool decoderFailed) {
++    if (decoderFailed) fullHdUnavailable = true;
++    if (!streamRequestId || requestedStreamQuality == currentOutputQuality()) return;
 +    if (season)
 +        requestSeasonVideoUrl(episodeResult.bvid, episodeResult.cid, false, true);
 +    else
@@ -24,7 +30,8 @@
 +void VideoDetail::requestVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo, bool refreshStreamOnly) {
 +    if (!cid) return;
 +    const auto request = ++streamRequestId;
-+    const int quality = cm0::outputVideoQuality(defaultQuality, cm0::usingLcd());
++    if (!refreshStreamOnly) fullHdUnavailable = false;
++    const int quality = currentOutputQuality();
 +    requestedStreamQuality = quality;
      // 重置MPV
 -    MPVCore::instance().reset();
@@ -47,6 +54,10 @@
 +            brls::sync([ASYNC_TOKEN, request, cid, refreshStreamOnly, result]() {
 +                ASYNC_RELEASE
 +                if (request != streamRequestId) return;
++                if (requestedStreamQuality == cm0::maxVideoQuality && result.accept_quality.empty()) {
++                    refreshOutputQuality(false, true);
++                    return;
++                }
 +                if (refreshStreamOnly && loadedStreamCid == cid && result.accept_quality.empty()) {
 +                    requestedStreamQuality = 0;
 +                    brls::Application::notify("当前画质暂不可用，继续播放原片源");
@@ -82,14 +93,15 @@
 +    if (refreshStreamOnly) return;
      // 请求当前视频在线人数
      this->requestVideoOnline(bvid, cid);
-@@ -299,28 +333,52 @@
+@@ -299,28 +344,57 @@
 
  /// 获取番剧地址
 -void VideoDetail::requestSeasonVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo) {
 +void VideoDetail::requestSeasonVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo, bool refreshStreamOnly) {
 +    if (!cid) return;
 +    const auto request = ++streamRequestId;
-+    const int quality = cm0::outputVideoQuality(defaultQuality, cm0::usingLcd());
++    if (!refreshStreamOnly) fullHdUnavailable = false;
++    const int quality = currentOutputQuality();
 +    requestedStreamQuality = quality;
      // 重置MPV
 -    MPVCore::instance().reset();
@@ -112,6 +124,10 @@
 +                ASYNC_RELEASE
 +                if (request != streamRequestId) return;
                  brls::Logger::debug("BILI::get_video_url");
++                if (requestedStreamQuality == cm0::maxVideoQuality && result.video_info.accept_quality.empty()) {
++                    refreshOutputQuality(true, true);
++                    return;
++                }
 +                if (refreshStreamOnly && loadedStreamCid == cid && result.video_info.accept_quality.empty()) {
 +                    requestedStreamQuality = 0;
 +                    brls::Application::notify("当前画质暂不可用，继续播放原片源");
@@ -147,11 +163,37 @@
 +    if (refreshStreamOnly) return;
      // 请求当前视频在线人数
      this->requestVideoOnline(bvid, cid);
-@@ -341,5 +399,6 @@
+@@ -341,5 +415,6 @@
      BILI::get_video_url_cast(
          oid, cid, type, 120, ProgramConfig::instance().getCSRF(),
 -        [ASYNC_TOKEN](const bilibili::VideoUrlResult& result) {
 +        [ASYNC_TOKEN, landscape=landscapeQualityMax, portrait=portraitQualityMax, codec=BILI::VIDEO_CODEC](bilibili::VideoUrlResult result) {
-+            cm0::prepareVideoStreams(result, landscape, portrait, codec, cm0::maxVideoQuality);
++            cm0::prepareVideoStreams(result, landscape, portrait, codec, 64);
              brls::sync([ASYNC_TOKEN, result]() {
                  ASYNC_RELEASE
+@@ -523,16 +598,18 @@
+ void VideoDetail::requestVideoPageDetail(const std::string& bvid, uint64_t cid, bool requestVideoHistory) {
+     brls::Logger::debug("请求字幕：bvid: {} cid: {}", bvid, cid);
++    const auto request = ++pageDetailRequestId;
+     ASYNC_RETAIN
+     BILI::get_page_detail(
+         bvid, cid,
+-        [ASYNC_TOKEN, requestVideoHistory](const bilibili::VideoPageResult& result) {
++        [ASYNC_TOKEN, request, requestVideoHistory](const bilibili::VideoPageResult& result) {
++            brls::sync([ASYNC_TOKEN, request, result, requestVideoHistory]() {
++                ASYNC_RELEASE
++                if (request != pageDetailRequestId) return;
+ #ifdef DRAW_DANMAKU_MASK
+-            if (!result.mask_url.empty()) {
+-                brls::Logger::debug("获取防遮挡数据: {}", result.mask_url);
+-                DanmakuCore::instance().loadMaskData(result.mask_url);
+-            }
++                if (!result.mask_url.empty()) {
++                    brls::Logger::debug("获取防遮挡数据: {}", result.mask_url);
++                    DanmakuCore::instance().loadMaskData(result.mask_url);
++                }
+ #endif
+-            brls::sync([ASYNC_TOKEN, result, requestVideoHistory]() {
+-                ASYNC_RELEASE
+                 SubtitleCore::instance().setSubtitleList(result);
+                 // 存在UP主设置的字幕

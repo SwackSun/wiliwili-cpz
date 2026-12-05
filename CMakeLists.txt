@@ -3,7 +3,7 @@ project(wiliwili_cm0 LANGUAGES C CXX)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(WILIWILI_INTERNAL_VERSION "v1.6.5")
+set(WILIWILI_INTERNAL_VERSION "v1.6.6")
 set(WILIWILI_MEDIA_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/build/media" CACHE PATH "Buildroot media output")
 set(WILIWILI_SOURCE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Root of the wiliwili source checkout")
 
@@ -180,7 +180,7 @@ target_sources(wiliwili PRIVATE src/danmaku-live.cpp src/danmaku-socket.cpp)
 find_path(DRM_INCLUDE_DIR drm.h PATH_SUFFIXES libdrm REQUIRED)
 target_include_directories(wiliwili PRIVATE "${DRM_INCLUDE_DIR}")
 find_package(Freetype REQUIRED)
-target_link_libraries(wiliwili PRIVATE GLESv2 EGL crypto drm Freetype::Freetype)
+target_link_libraries(wiliwili PRIVATE GLESv2 EGL crypto drm avcodec avutil Freetype::Freetype)
 foreach(symbol mpv_render_context_render nvgUpdateImage SDL_EGL_CreateOffscreenSurface SDL_GL_CreateContext SDL_CreateWindow SDL_PollEvent SDL_GL_SwapWindow
                SDL_SetWindowSize SDL_SetWindowMinimumSize SDL_SetWindowMaximumSize SDL_SetWindowFullscreen)
     target_link_options(wiliwili PRIVATE "LINKER:--wrap=${symbol}")
@@ -209,7 +209,7 @@ install(DIRECTORY "${port_resources}/" DESTINATION share/wiliwili-cpz/resources 
 install(FILES upstream/LICENSE DESTINATION share/doc/wiliwili-cpz COMPONENT wiliwili-cpz)
 install(FILES "${art}/GCC-RUNTIME" DESTINATION share/doc/wiliwili-cpz/licenses/toolchain COMPONENT wiliwili-cpz)
 install(FILES USAGE.md DESTINATION share/doc/wiliwili-cpz RENAME README.md COMPONENT wiliwili-cpz)
-install(DIRECTORY patches/media/mpv DESTINATION share/doc/wiliwili-cpz/patches COMPONENT wiliwili-cpz)
+install(DIRECTORY patches/media/ffmpeg patches/media/mpv DESTINATION share/doc/wiliwili-cpz/patches COMPONENT wiliwili-cpz)
 foreach(dep OpenCC borealis cpr pystring lunasvg borealis/library/lib/extern/SDL
         borealis/library/lib/extern/fmt borealis/library/lib/extern/nanovg
         borealis/library/lib/extern/tweeny borealis/library/lib/extern/yoga)

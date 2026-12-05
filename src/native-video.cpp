@@ -16,6 +16,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+extern "C" {
+#include <libavutil/buffer.h>
+int avpriv_bcm_export_nv12(const AVBufferRef*);
+}
+
 namespace cm0 {
 namespace {
 struct Buffer {
@@ -24,11 +29,14 @@ struct Buffer {
     uint32_t pitch[4]{}, offset[4]{};
     uint64_t size = 0;
     uint8_t* data = nullptr;
+    AVBufferRef* capture = nullptr;
     Buffer(int fd, uint32_t w, uint32_t h, uint32_t fmt) : fd(fd), width(w), height(h), format(fmt) {}
     ~Buffer() {
         if (id)
             drmModeRmFB(fd, id);
-        if (data)
+        if (capture)
+            av_buffer_unref(&capture);
+        else if (data)
             munmap(data, size);
         if (handle) {
             drm_mode_destroy_dumb request{};
@@ -41,29 +49,53 @@ struct Buffer {
             return true;
         const bool rgb = format != DRM_FORMAT_NV12;
         const unsigned bytes = format == DRM_FORMAT_ARGB4444 ? 2 : (rgb ? 4 : 1);
-        pitch[0] = (w * bytes + 63) & ~63u;
-        pitch[1] = rgb ? 0 : pitch[0];
-        offset[1] = rgb ? 0 : pitch[0] * h;
-        if (uint64_t(pitch[0]) * h + uint64_t(pitch[1]) * (h / 2) > size)
+        const uint32_t stride = (w * bytes + 63) & ~63u;
+        uint32_t pitches[4]{stride, rgb ? 0 : stride};
+        uint32_t offsets[4]{0, rgb ? 0 : stride * h};
+        if (uint64_t(stride) * h + uint64_t(pitches[1]) * (h / 2) > size)
             return false;
         uint32_t handles[4]{handle, rgb ? 0u : handle};
         uint32_t next = 0;
-        if (drmModeAddFB2(fd, w, h, format, handles, pitch, offset, &next, 0))
+        if (drmModeAddFB2(fd, w, h, format, handles, pitches, offsets, &next, 0))
             return false;
         if (id)
             drmModeRmFB(fd, id);
         id = next;
+        std::copy_n(pitches, 4, pitch);
+        std::copy_n(offsets, 4, offset);
         width = w;
         height = h;
+        return true;
+    }
+    bool importNv12(const mpv_cm0_frame& f) {
+        if (!f.buffer || f.planes[0] != f.buffer->data || f.stride[0] < f.width ||
+            f.stride[0] != f.stride[1]) return false;
+        const auto chroma = uintptr_t(f.planes[1]) - uintptr_t(f.planes[0]);
+        const uint64_t stride = f.stride[0];
+        if (chroma < stride * height || chroma > UINT32_MAX ||
+            chroma + stride * (height / 2) > f.buffer->size) return false;
+        int dma = avpriv_bcm_export_nv12(f.buffer);
+        if (dma < 0) return false;
+        uint32_t gem = 0;
+        const int imported = drmPrimeFDToHandle(fd, dma, &gem);
+        close(dma);
+        if (imported) return false;
+        uint32_t handles[4]{gem, gem};
+        pitch[0] = pitch[1] = f.stride[0];
+        offset[1] = static_cast<uint32_t>(chroma);
+        const int added = drmModeAddFB2(fd, width, height, format, handles, pitch, offset, &id, 0);
+        drmCloseBufferHandle(fd, gem);
+        if (added) return false;
+        capture = av_buffer_ref(f.buffer);
+        if (!capture) return false;
+        data = f.planes[0];
         return true;
     }
     bool allocate() {
         const bool rgb = format != DRM_FORMAT_NV12;
         drm_mode_create_dumb create{};
-        // Reserve scanout memory before Mesa loads UI textures. Leave enough
-        // room for the aligned chroma rows of a portrait 720x1280 stream.
-        create.width = rgb ? width : 1280;
-        create.height = rgb ? height : 1152;
+        create.width = rgb ? width : (width + 63) & ~63u;
+        create.height = rgb ? height : height + height / 2;
         create.bpp = format == DRM_FORMAT_ARGB4444 ? 16 : (rgb ? 32 : 8);
         if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create))
             return false;
@@ -240,8 +272,7 @@ struct NativeVideo::State {
                 }
             }
         }
-        return ui.id && images.reserve(fd, 1280, 720, DRM_FORMAT_NV12) &&
-               overlays.reserve(fd, uiWidth, uiHeight, DRM_FORMAT_ARGB8888);
+        return ui.id && overlays.reserve(fd, uiWidth, uiHeight, DRM_FORMAT_ARGB8888);
     }
     ~State() {
         images = {};
@@ -269,8 +300,10 @@ DanmakuStrip* NativeVideo::requestDanmaku() {
 
 void NativeVideo::hide() {
     auto& s = *state;
-    if (!s.visible)
+    if (!s.visible) {
+        s.images = {};
         return;
+    }
     auto* req = drmModeAtomicAlloc();
     if (req) {
         s.video.disable(req);
@@ -279,6 +312,7 @@ void NativeVideo::hide() {
         drmModeAtomicCommit(s.fd, req, 0, nullptr);
         drmModeAtomicFree(req);
     }
+    s.images = {};
     s.visible = false;
     s.commentsVisible = s.commentsRequested = false;
     s.comments.reset();
@@ -331,30 +365,43 @@ void NativeVideo::composeScreenshot(std::vector<uint32_t>& ui, int w, int h) con
 }
 bool NativeVideo::upload(const mpv_cm0_frame& f, int w, int h) {
     auto& s = *state;
-    if (w <= 0 || h <= 0 || f.width <= 0 || f.height <= 0 || std::max(f.width, f.height) > 1280 ||
-        std::min(f.width, f.height) > 720 || (f.width & 1) || (f.height & 1))
+    if (w <= 0 || h <= 0 || f.width <= 0 || f.height <= 0 || std::max(f.width, f.height) > 1920 ||
+        std::min(f.width, f.height) > 1080 || (f.width & 1) || (f.height & 1))
         return false;
     // VC4 accounts each YUV plane separately in its scanout clock budget.
     // Interleaved chroma fits alongside fbcon and the fullscreen ARGB controls at 1080p60.
-    auto* b = s.images.next(f.width, f.height);
-    if (!b)
-        return false;
-    b->copy(0, f.planes[0], f.stride[0], f.width, f.height);
-    if (f.nv12) {
-        b->copy(1, f.planes[1], f.stride[1], f.width, f.height / 2);
+    auto& back = s.images.buffers[1 - s.images.displayed];
+    if (std::max(f.width, f.height) > 1280 || std::min(f.width, f.height) > 720) {
+        auto page = std::make_unique<Buffer>(s.fd, f.width, f.height, DRM_FORMAT_NV12);
+        if (!f.nv12 || !page->importNv12(f)) return false;
+        back = std::move(page);
+        s.images.pending = true;
     } else {
-        for (int y = 0; y < f.height / 2; ++y) {
-            auto* dst = b->data + b->offset[1] + y * b->pitch[1];
-            auto* u = f.planes[1] + y * f.stride[1];
-            auto* v = f.planes[2] + y * f.stride[2];
-            int x = 0;
-            for (; x + 16 <= f.width / 2; x += 16) {
-                uint8x16x2_t uv{{vld1q_u8(u + x), vld1q_u8(v + x)}};
-                vst2q_u8(dst + 2 * x, uv);
-            }
-            for (; x < f.width / 2; ++x) {
-                dst[2 * x] = u[x];
-                dst[2 * x + 1] = v[x];
+        if (!back || back->capture || back->width != unsigned(f.width) || back->height != unsigned(f.height)) {
+            auto page = std::make_unique<Buffer>(s.fd, f.width, f.height, DRM_FORMAT_NV12);
+            if (!page->allocate()) return false;
+            back = std::move(page);
+        }
+        auto* b = s.images.next(f.width, f.height);
+        if (!b)
+            return false;
+        b->copy(0, f.planes[0], f.stride[0], f.width, f.height);
+        if (f.nv12) {
+            b->copy(1, f.planes[1], f.stride[1], f.width, f.height / 2);
+        } else {
+            for (int y = 0; y < f.height / 2; ++y) {
+                auto* dst = b->data + b->offset[1] + y * b->pitch[1];
+                auto* u = f.planes[1] + y * f.stride[1];
+                auto* v = f.planes[2] + y * f.stride[2];
+                int x = 0;
+                for (; x + 16 <= f.width / 2; x += 16) {
+                    uint8x16x2_t uv{{vld1q_u8(u + x), vld1q_u8(v + x)}};
+                    vst2q_u8(dst + 2 * x, uv);
+                }
+                for (; x < f.width / 2; ++x) {
+                    dst[2 * x] = u[x];
+                    dst[2 * x + 1] = v[x];
+                }
             }
         }
     }
@@ -445,11 +492,13 @@ bool NativeVideo::show(const std::vector<uint32_t>& pixels, int w, int h) {
         return false;
     }
     if (!s.visible)
-        std::cerr << "HDMI video plane " << b->width << 'x' << b->height << " on " << s.width << 'x' << s.height
+        std::cerr << "HDMI video plane " << b->width << 'x' << b->height << (b->capture ? " DMA-BUF on " : " on ") << s.width << 'x' << s.height
                   << '\n';
     s.visible = true;
     s.commentsVisible = stripDisplayed;
     s.images.finish();
+    auto& retired = s.images.buffers[1 - s.images.displayed];
+    if (retired && (retired->capture || b->capture)) retired.reset();
     s.overlays.finish();
     s.strips.finish();
     return true;

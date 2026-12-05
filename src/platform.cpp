@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
@@ -37,11 +38,13 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <utility>
+#include <unistd.h>
 #include <vector>
 
 int runClient(int, char**, const std::string&);
 
 extern "C" {
+unsigned avpriv_bcm_decoder_errors();
 struct SDL_VideoDevice;
 EGLSurface __real_SDL_EGL_CreateOffscreenSurface(SDL_VideoDevice*, int, int);
 void __real_SDL_SetWindowSize(SDL_Window*, int, int);
@@ -79,7 +82,11 @@ void applyGain(mpv_handle* player, PlaybackGain gain) {
     if (!gain.mute) mpv_set_property(player, "mute", MPV_FORMAT_FLAG, &gain.mute);
 }
 
+enum class FullHd { off, playing, retryPending, retryIssued };
+
 struct Session {
+    FullHd fullHd = FullHd::off;
+    unsigned decoderErrors = 0;
     cm0::LcdOrientation orientation;
     std::unique_ptr<cm0::Display> display;
     std::unique_ptr<cm0::Keyboard> keyboard;
@@ -88,7 +95,7 @@ struct Session {
     Clock::time_point nextProbe{};
     Clock::time_point firstFrame{};
     Clock::time_point nextNativeProbe{};
-    Clock::time_point lastNativeDraw{};
+    bool fullscreenControls = false;
     std::string screenshot;
     unsigned frames = 0;
     std::unique_ptr<cm0::NativeVideo> native;
@@ -233,8 +240,12 @@ bool mediaKey(Session& s, unsigned key) {
         auto* player = dynamic_cast<BasePlayerActivity*>(*it);
         if (!player && !dynamic_cast<LiveActivity*>(*it)) continue;
         if (key == KEY_PLAYPAUSE) {
-            const char* args[] = {"cycle", "pause", nullptr};
-            mpv_command(s.player, args);
+            int paused = 0;
+            if (mpv_get_property(s.player, "pause", MPV_FORMAT_FLAG, &paused) >= 0) {
+                auto& core = MPVCore::instance();
+                if (paused) core.resume();
+                else core.pause();
+            }
         } else if (player && brls::Application::getCurrentFocus()) {
             bool season = dynamic_cast<PlayerSeasonActivity*>(player) != nullptr;
             if (!player->mediaListReady(season)) return true;
@@ -308,6 +319,15 @@ void pollDevice() {
     if (s.display && now >= s.nextProbe) {
         const bool wasHdmi = s.display->usingHdmi();
         const auto stack = brls::Application::getActivitiesStack();
+        auto refreshQuality = [&](bool decoderFailed) {
+            for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+                if (dynamic_cast<LiveActivity*>(*it)) break;
+                if (auto* player = dynamic_cast<BasePlayerActivity*>(*it)) {
+                    player->refreshOutputQuality(dynamic_cast<PlayerSeasonActivity*>(player) != nullptr, decoderFailed);
+                    break;
+                }
+            }
+        };
         if (s.display->update()) {
             if (wasHdmi != s.display->usingHdmi()) {
                 s.lcdLayout = !s.display->usingHdmi();
@@ -316,24 +336,23 @@ void pollDevice() {
                 if (stack.empty()) s.startupLcdLayout = s.lcdLayout;
                 else cm0::setClientDisplayLayout(s.lcdLayout);
                 s.native.reset();
-                s.lastNativeDraw = {};
-                resizeCanvas(s, s.display->usingHdmi(), false);
+                resizeCanvas(s, s.display->usingHdmi(), s.fullscreenControls);
                 selectOutput(s);
                 for (auto* activity : stack) {
                     if (auto* video = dynamic_cast<VideoView*>(activity->getView("video")))
                         cm0::refreshVideoLayout(*video, s.lcdLayout);
                 }
-                for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
-                    if (dynamic_cast<LiveActivity*>(*it)) break;
-                    if (auto* player = dynamic_cast<BasePlayerActivity*>(*it)) {
-                        player->refreshOutputQuality(dynamic_cast<PlayerSeasonActivity*>(player) != nullptr);
-                        break;
-                    }
-                }
+                refreshQuality(false);
             } else {
                 selectOutput(s);
                 if (!s.rgb.empty()) s.display->present(s.rgb, width, height, s.orientation.edge());
             }
+        }
+        if (s.fullHd == FullHd::playing && avpriv_bcm_decoder_errors() != s.decoderErrors)
+            cm0::retryAt720p();
+        if (s.fullHd == FullHd::retryPending) {
+            s.fullHd = FullHd::retryIssued;
+            if (s.display->usingHdmi()) refreshQuality(true);
         }
         // The player can update its existing controls. Browsing layouts can
         // have a different view tree, so rebuild once playback has been left.
@@ -358,10 +377,8 @@ void pollDevice() {
         brls::Application::setActiveEvent(true);
     }
     if (s.display && s.display->usingHdmi() && !s.quit) {
-        // Avoid resizing for a single missing video frame, e.g. during a seek.
-        const bool controls = s.native && s.lastNativeDraw != Clock::time_point{} &&
-            now - s.lastNativeDraw < std::chrono::seconds(1);
-        resizeCanvas(s, true, controls);
+        // Keep the compact UI surface throughout fullscreen seeks and stream changes.
+        resizeCanvas(s, true, s.native && s.fullscreenControls);
     }
     if (!s.keyboard) return;
     const auto inputEdge = s.lcdLayout ? s.orientation.edge() : cm0::TopEdge::Top;
@@ -420,6 +437,32 @@ bool cm0::compactLayout() { return session && session->lcdLayout; }
 
 bool cm0::usingLcd() {
     return session && session->display && !session->display->usingHdmi();
+}
+
+bool cm0::canPlayFullHd() {
+    return session && session->native && session->display && session->display->usingHdmi() &&
+        access("/dev/video10", R_OK | W_OK) == 0;
+}
+
+void cm0::setFullHdStream(bool active) {
+    if (!session) return;
+    if ((active || session->fullHd != FullHd::off) && session->native) {
+        session->native->hide();
+        session->nativeFrame = false;
+    }
+    session->fullHd = active ? FullHd::playing : FullHd::off;
+    session->decoderErrors = avpriv_bcm_decoder_errors();
+}
+
+bool cm0::fullHdStream() { return session && session->fullHd != FullHd::off; }
+
+bool cm0::retryAt720p() {
+    if (!fullHdStream()) return false;
+    if (session->fullHd == FullHd::playing) {
+        std::clog << "HDMI 1080p unavailable, requesting a lower stream\n";
+        session->fullHd = FullHd::retryPending;
+    }
+    return true;
 }
 
 void cm0::attachPlayer(mpv_handle* handle, bool lowQuality) {
@@ -554,6 +597,7 @@ extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_ren
         mpv_cm0_present sink{[](const mpv_cm0_frame* f) {
             auto& s = *session;
             s.nativeFrame = s.native->upload(*f,s.targetWidth,s.targetHeight);
+            if (!s.nativeFrame && (f->width > 1280 || f->height > 720)) cm0::retryAt720p();
             return int(s.nativeFrame);
         }};
         std::array<mpv_render_param,16> args{};
@@ -593,10 +637,9 @@ extern "C" void __wrap_nvgUpdateImage(NVGcontext* vg, int id, const unsigned cha
 extern "C" void __wrap_SDL_GL_SwapWindow(SDL_Window* window) {
     auto& s = *session;
     const bool fullscreen = std::exchange(s.drewVideoView, false) && s.fullscreen;
-    if (s.drewVideo) s.lastNativeDraw = Clock::now();
+    s.fullscreenControls = fullscreen;
     const bool leavingCompactCanvas = width == 640 && !fullscreen && !s.drewVideo;
     if (leavingCompactCanvas) {
-        s.lastNativeDraw = {};
         std::cerr << "HDMI fullscreen exit: waiting for the 1280x720 canvas\n";
     }
     if ((s.drewVideo && width > 640) || leavingCompactCanvas) {
@@ -624,6 +667,7 @@ extern "C" void __wrap_SDL_GL_SwapWindow(SDL_Window* window) {
         if (s.drewVideo) {
             presented = s.native->show(s.rgb,width,height);
             if (!presented) {
+                cm0::retryAt720p();
                 s.native.reset();
                 s.nextNativeProbe = Clock::now() + std::chrono::seconds(5);
                 s.nativeFrame = false;
@@ -644,6 +688,7 @@ extern "C" void __wrap_SDL_GL_SwapWindow(SDL_Window* window) {
 }
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::string display = "auto", screenshot, bvid;
     std::vector<char*> args{argv[0]};
     for (int i = 1; i < argc; ++i) {

@@ -14,7 +14,7 @@
 -// 默认清晰度 (116 为 1080P@60)
 -#define WILI_VIDEO_QUALITY_DEFAULT 116
 +// Guests are limited separately below. Preserve the saved tier for returning viewers.
-+#define WILI_VIDEO_QUALITY_DEFAULT 64
++#define WILI_VIDEO_QUALITY_DEFAULT 80
  // 横屏视频最高清晰度 (127 为 8K, 128 即无限制)
  #define WILI_VIDEO_QUALITY_LANDSCAPE_MAX 128
 @@ -145 +148 @@
