@@ -1,0 +1,48 @@
+name: Publish wiliwili-cpz v1.6.8
+on:
+  push:
+    branches: ['release-inputs/v1.6.8']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      INPUT_REF: ${{ github.ref }}
+      INPUT_SHA: ${{ github.sha }}
+    steps:
+      - name: Publish and verify official release
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GH_REPO" = 'SwackSun/wiliwili-cpz'
+          tag=v1.6.8
+          git init -q bundle
+          git -C bundle fetch -q --depth=1 "https://github.com/$GH_REPO.git" "$INPUT_REF"
+          test "$(git -C bundle rev-parse FETCH_HEAD)" = "$INPUT_SHA"
+          git -C bundle checkout -q --detach FETCH_HEAD
+          cd bundle
+          source_commit=$(cat SOURCE-HEAD)
+          test "$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)" = "$source_commit"
+          test "$(gh api "repos/$GH_REPO/branches/dev" --jq .commit.sha)" = "$source_commit"
+          git init -q port
+          git -C port fetch -q --no-tags "https://github.com/$GH_REPO.git" "refs/tags/$tag"
+          test "$(git -C port rev-parse 'FETCH_HEAD^{commit}')" = "$source_commit"
+          previous=wiliwili-cpz-v1.6.7-sources.tar.gz
+          gh release download v1.6.7 --pattern "$previous"
+          bash prepare-sources.sh port "$previous"
+          sha256sum --strict -c SHA256SUMS
+          ipk=wiliwili-cpz_1.6.8_aarch64.ipk
+          sources=wiliwili-cpz-v1.6.8-sources.tar.gz
+          gh release create "$tag" --verify-tag --draft --title "wiliwili-cpz $tag" \
+            --notes-file notes.md "$ipk" "$sources" SHA256SUMS
+          gh release edit "$tag" --draft=false --latest
+          release=$(gh api "repos/$GH_REPO/releases/latest")
+          jq -e '.tag_name == "v1.6.8" and (.draft | not) and (.prerelease | not) and (.assets | length == 3)' <<<"$release"
+          while read -r hash name; do
+            jq -e --arg name "$name" --arg digest "sha256:$hash" \
+              '.assets | any(.name == $name and .digest == $digest and .state == "uploaded")' <<<"$release"
+          done < SHA256SUMS
