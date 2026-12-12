@@ -31,6 +31,7 @@ public:
     explicit Display(std::string choice);
     ~Display();
     bool update();
+    void clearVideoBackground();
     void present(const std::vector<std::uint32_t>& rgb, int width, int height, TopEdge edge);
     bool usingHdmi() const;
 

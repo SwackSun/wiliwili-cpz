@@ -7,14 +7,19 @@
 +#include "playback-display.hpp"
  #include <borealis/core/thread.hpp>
  #include <borealis/core/touch/tap_gesture.hpp>
-@@ -448,5 +450,5 @@
+@@ -344,3 +346,4 @@
+                     if (PLAYER_STRATEGY == PlayerStrategy::LOOP) {
++                        if (cm0::refreshCurrentVideo(cm0::VideoRefresh::replay)) return;
+                         MPVCore::instance().seek(0);
+                         MPVCore::instance().resume();
+@@ -448,5 +451,5 @@
      if (!this->videoUrlResult.dash.video.empty()) {
          // dash格式的视频无需重复请求视频链接，这里简单的设置清晰度即可
 -        videoUrlResult.quality = BasePlayerActivity::defaultQuality;
 +        videoUrlResult.quality = currentOutputQuality();
          this->onVideoPlayUrl(videoUrlResult);
          return;
-@@ -464,8 +466,12 @@
+@@ -464,8 +467,12 @@
      if (this->videoUrlResult.accept_description.empty()) return;
 
 +    const auto choices = videoUrlResult.accept_quality;
@@ -29,7 +34,7 @@
 +            int code = choices[selected];
  #ifdef __PSV__
              if (code > 64) {
-@@ -473,16 +479,18 @@
+@@ -473,16 +480,18 @@
              }
  #endif
 +            // 如果未登录选择了大于等于480P清晰度的视频
@@ -56,27 +61,31 @@
 +        selectedIndex);
      auto* recycler = dropdown->getRecyclingList();
      recycler->registerCell("Cell", []() { return new QualityCell(); });
-@@ -535,5 +542,11 @@
+@@ -535,5 +544,15 @@
 
      // 获取预设的跳转位置
 -    int start    = this->getProgress();
 +    auto& mpv = MPVCore::instance();
 +    double position = 0;
-+    const bool resumeHere = switchingDisplayStream &&
-+        mpv_get_property(mpv.getHandle(), "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0;
-+    const bool playing = resumeHere && !mpv.isPaused();
++    const bool recovering = switchingDisplayStream && recoveryRequest == streamRequestId;
++    const bool replay = recovering && replayFromStart;
++    const bool resumeHere = replay || (switchingDisplayStream &&
++        ((recovering &&
++          mpv_get_property(mpv.getHandle(), "audio-pts", MPV_FORMAT_DOUBLE, &position) >= 0) ||
++         mpv_get_property(mpv.getHandle(), "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0));
++    const bool playing = replay || (resumeHere && !mpv.isPaused());
 +    int start = resumeHere ? static_cast<int>(position) : this->getProgress();
 +    if (resumeHere) this->setProgress(start);
      int end      = -1;
      int clipOpen = result.clipOpen, clipEnd = result.clipEnd;
-@@ -567,5 +580,5 @@
+@@ -567,5 +586,5 @@
 
      // 当要跳转的进度距离尾部只有 5s，就重新播放
 -    if (start > 0 && abs(time_sec - start) <= 5) start = 0;
 +    if (!resumeHere && start > 0 && abs(time_sec - start) <= 5) start = 0;
 
      // 跳过片头片尾
-@@ -594,23 +607,19 @@
+@@ -594,23 +613,19 @@
      }
 
 +    cm0::setFullHdStream(false);
@@ -111,7 +120,7 @@
 +        videoUrlResult.quality = selected;
 
          // 找到当前清晰度下可用的视频
-@@ -686,10 +695,14 @@
+@@ -686,10 +701,14 @@
 
          // 给播放器设置链接
 -        this->video->setUrl(v.base_url, start, end, audios);
@@ -132,14 +141,14 @@
 +            mpv.setBackupUrl(backup, options);
      } else {
          // flv
-@@ -709,4 +720,6 @@
+@@ -709,4 +728,6 @@
      }
 
 +    if (resumeHere) cm0::setDisplayResume(playing);
 +
      // 设置mpv事件
      // 1.更新清晰度
-@@ -728,5 +741,5 @@
+@@ -728,5 +749,5 @@
 
      // 根据配置决定是否自动全屏
 -    if (ProgramConfig::instance().getBoolOption(SettingItem::PLAYER_AUTO_FULLSCREEN) &&

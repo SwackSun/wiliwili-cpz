@@ -208,6 +208,14 @@ public:
         if (mode_.bits_per_pixel == 16) drawRows(pixels, row16_);
         else drawRows(pixels, row32_);
         previous_ = pixels;
+        blackBackground_ = false;
+    }
+
+    void clearForVideo() {
+        if (blackBackground_) return;
+        clearPixels();
+        previous_.clear(); // The next software frame must repaint even identical rows.
+        blackBackground_ = true;
     }
 
     std::string description() const {
@@ -271,9 +279,13 @@ private:
         row32_.resize(mode_.bits_per_pixel == 32 ? scaledWidth : 0);
         for (int x = 0; x < scaledWidth; ++x) columns_[x] = x * width / scaledWidth;
         for (int y = 0; y < scaledHeight; ++y) rows_[y] = y * height / scaledHeight;
+        clearPixels();
+        std::vector<std::uint32_t>().swap(previous_);
+    }
+
+    void clearPixels() {
         for (unsigned y = 0; y < mode_.yres; ++y)
             std::memset(rowAddress(y), 0, mode_.xres * bytesPerPixel());
-        std::vector<std::uint32_t>().swap(previous_);
     }
 
     template<class Pixel>
@@ -314,6 +326,7 @@ private:
     std::array<std::array<std::uint32_t, 256>, 3> palette_{};
     std::uint32_t alpha_ = 0;
     int sourceWidth_ = 0, sourceHeight_ = 0;
+    bool blackBackground_ = false;
     unsigned top_ = 0, left_ = 0;
     std::vector<int> columns_, rows_;
     std::vector<std::uint32_t> previous_, row32_;
@@ -387,6 +400,10 @@ void Display::present(const std::vector<std::uint32_t>& rgb, int width, int heig
 }
 
 bool Display::usingHdmi() const { return state_->usingHdmi; }
+
+void Display::clearVideoBackground() {
+    if (usingHdmi()) state_->framebuffer->clearForVideo();
+}
 
 struct Keyboard::State {
     // Clockwise order matches TopEdge. Convert a physical direction back to UI coordinates.

@@ -1,10 +1,11 @@
 --- video_view.cpp
 +++ video_view.cpp
-@@ -23,3 +23,2 @@
+@@ -23,3 +23,3 @@
  #include "fragment/player_setting.hpp"
 -#include "fragment/player_dlna_search.hpp"
++#include "playback-display.hpp"
  #include "view/video_view.hpp"
-@@ -423,14 +422,3 @@
+@@ -423,14 +423,3 @@
 
 -    /// 投屏按钮
 -    this->btnCastIcon->getParent()->registerClickAction([this](...) {
@@ -20,7 +21,14 @@
 -        new brls::TapGestureRecognizer(this->btnCastIcon->getParent()));
 +    hideDLNAButton();
 
-@@ -1298,8 +1286,4 @@
+@@ -878,4 +867,5 @@
+     if (this->mpvCore->isPaused()) {
+-        if (showReplay) {
++        if (showReplay || this->mpvCore->video_eof) {
++            if (cm0::refreshCurrentVideo(cm0::VideoRefresh::replay)) return;
+             this->mpvCore->seek(0);
+             this->mpvCore->resume();
+@@ -1298,8 +1288,4 @@
 
 -            // 当最前方的 activity 内不包含 videoView 时，不执行关闭全屏
 -            brls::Activity* top = activityStack[activityStack.size() - 1];
@@ -31,7 +39,7 @@
 +            // A delayed second exit can run after the fullscreen activity has been popped.
 +            if (activityStack.empty() || activityStack.back()->getView("video") != this) return;
 
-@@ -1543,5 +1527,3 @@
+@@ -1543,5 +1529,3 @@
  void VideoView::registerMpvEvent() {
 -    if (registerMPVEvent) {
 -        brls::Logger::error("VideoView already register MPV Event");

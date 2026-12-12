@@ -1,30 +1,31 @@
 --- video_detail.hpp
 +++ video_detail.hpp
-@@ -7,5 +7,5 @@
+@@ -7,5 +7,6 @@
  #include <borealis/core/event.hpp>
 
 -#include "presenter.h"
 +#include "presenter/presenter.h"
++#include "playback-display.hpp"
  #include "bilibili.h"
  #include "bilibili/result/video_detail_result.h"
-@@ -64,5 +64,5 @@
+@@ -64,5 +65,5 @@
       * @param requestHistoryInfo 是否获取历史播放进度
       */
 -    void requestVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo = true);
 +    void requestVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo = true, bool refreshStreamOnly = false);
 
      /**
-@@ -70,5 +70,5 @@
+@@ -70,5 +71,5 @@
       * @param requestHistoryInfo 是否获取历史播放进度
       */
 -    void requestSeasonVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo = true);
 +    void requestSeasonVideoUrl(const std::string& bvid, uint64_t cid, bool requestHistoryInfo = true, bool refreshStreamOnly = false);
 
      /// 获取投屏地址
-@@ -138,5 +138,32 @@
+@@ -138,5 +139,34 @@
      static inline int portraitQualityMax = 128;
 
-+    void refreshOutputQuality(bool season, bool decoderFailed = false);
++    bool refreshOutputQuality(bool season, cm0::VideoRefresh reason = cm0::VideoRefresh::outputChange);
 +    bool mediaListReady(bool season) const {
 +        if (season) return !episodeList.empty() && episodeResult.id != 0;
 +        return !videoDetailResult.pages.empty() && videoDetailPage.page > 0 &&
@@ -49,6 +50,8 @@
 +    bool fullHdUnavailable = false;
 +    uint64_t loadedStreamCid = 0;
 +    uint64_t streamRequestId = 0;
++    uint64_t recoveryRequest = 0;
++    bool replayFromStart = false;
 +    uint64_t pageDetailRequestId = 0;
 +    int requestedStreamQuality = 0;
 +    bool switchingDisplayStream = false;

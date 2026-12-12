@@ -11,6 +11,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <string>
 
@@ -90,7 +91,7 @@ void cm0::refreshVideoLayout(brls::View& video, bool lcd) {
     }
 }
 
-int runClient(int argc, char** argv, const std::string& bvid) {
+int runClient(int argc, char** argv, const std::function<void()>& openMedia) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "-d") brls::Logger::setLogLevel(brls::LogLevel::LOG_DEBUG);
@@ -124,7 +125,7 @@ int runClient(int argc, char** argv, const std::string& bvid) {
     }
     cm0::setClientDisplayLayout(cm0::compactLayout());
     Intent::openMain();
-    if (!bvid.empty()) Intent::openBV(bvid);
+    if (openMedia) openMedia();
     while (brls::Application::mainLoop()) {}
 
     const bool restart = brls::DesktopPlatform::RESTART_APP;

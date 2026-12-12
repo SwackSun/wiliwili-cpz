@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "device-runtime.hpp"
+#include "cache-recovery.hpp"
 #include "danmaku-strip.hpp"
 #include "linear-surface.hpp"
 #include "lcd-search-input.hpp"
@@ -21,6 +22,9 @@
 #include "activity/live_player_activity.hpp"
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <functional>
+#include <limits>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -41,7 +45,7 @@
 #include <unistd.h>
 #include <vector>
 
-int runClient(int, char**, const std::string&);
+int runClient(int, char**, const std::function<void()>&);
 
 extern "C" {
 unsigned avpriv_bcm_decoder_errors();
@@ -85,6 +89,8 @@ void applyGain(mpv_handle* player, PlaybackGain gain) {
 enum class FullHd { off, playing, retryPending, retryIssued };
 
 struct Session {
+    cm0::CacheRecovery cacheRecovery;
+    bool hasVideoFrame = false;
     FullHd fullHd = FullHd::off;
     unsigned decoderErrors = 0;
     cm0::LcdOrientation orientation;
@@ -243,6 +249,7 @@ bool mediaKey(Session& s, unsigned key) {
             int paused = 0;
             if (mpv_get_property(s.player, "pause", MPV_FORMAT_FLAG, &paused) >= 0) {
                 auto& core = MPVCore::instance();
+                if (paused && core.video_eof && cm0::refreshCurrentVideo(cm0::VideoRefresh::replay)) return true;
                 if (paused) core.resume();
                 else core.pause();
             }
@@ -319,15 +326,17 @@ void pollDevice() {
     if (s.display && now >= s.nextProbe) {
         const bool wasHdmi = s.display->usingHdmi();
         const auto stack = brls::Application::getActivitiesStack();
-        auto refreshQuality = [&](bool decoderFailed) {
-            for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
-                if (dynamic_cast<LiveActivity*>(*it)) break;
-                if (auto* player = dynamic_cast<BasePlayerActivity*>(*it)) {
-                    player->refreshOutputQuality(dynamic_cast<PlayerSeasonActivity*>(player) != nullptr, decoderFailed);
-                    break;
-                }
+        if (s.cacheRecovery.active() && s.player) {
+            double audio = 0;
+            const auto& core = MPVCore::instance();
+            if (core.video_paused || core.video_seeking || core.video_stopped || core.video_eof) {
+                s.cacheRecovery = {};
+            } else if (mpv_get_property(s.player, "audio-pts", MPV_FORMAT_DOUBLE, &audio) >= 0 &&
+                       s.cacheRecovery.stalled(audio)) {
+                std::clog << "No new video frames after cache resume at audio time " << audio << '\n';
+                cm0::refreshCurrentVideo(cm0::VideoRefresh::cacheStall);
             }
-        };
+        }
         if (s.display->update()) {
             if (wasHdmi != s.display->usingHdmi()) {
                 s.lcdLayout = !s.display->usingHdmi();
@@ -342,7 +351,7 @@ void pollDevice() {
                     if (auto* video = dynamic_cast<VideoView*>(activity->getView("video")))
                         cm0::refreshVideoLayout(*video, s.lcdLayout);
                 }
-                refreshQuality(false);
+                cm0::refreshCurrentVideo(cm0::VideoRefresh::outputChange);
             } else {
                 selectOutput(s);
                 if (!s.rgb.empty()) s.display->present(s.rgb, width, height, s.orientation.edge());
@@ -352,7 +361,7 @@ void pollDevice() {
             cm0::retryAt720p();
         if (s.fullHd == FullHd::retryPending) {
             s.fullHd = FullHd::retryIssued;
-            if (s.display->usingHdmi()) refreshQuality(true);
+            if (s.display->usingHdmi()) cm0::refreshCurrentVideo(cm0::VideoRefresh::decoderFailure);
         }
         // The player can update its existing controls. Browsing layouts can
         // have a different view tree, so rebuild once playback has been left.
@@ -444,6 +453,26 @@ bool cm0::canPlayFullHd() {
         access("/dev/video10", R_OK | W_OK) == 0;
 }
 
+bool cm0::refreshCurrentVideo(VideoRefresh reason) {
+    const auto stack = brls::Application::getActivitiesStack();
+    for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+        if (dynamic_cast<LiveActivity*>(*it)) break;
+        if (auto* player = dynamic_cast<BasePlayerActivity*>(*it))
+            return player->refreshOutputQuality(dynamic_cast<PlayerSeasonActivity*>(player) != nullptr, reason);
+    }
+    return false;
+}
+
+void cm0::onCachePause(bool paused) {
+    if (session && session->hasVideoFrame) session->cacheRecovery.cachePaused(paused);
+}
+
+void cm0::resetCacheRecovery(bool newFile) {
+    if (!session) return;
+    session->cacheRecovery = {};
+    if (newFile) session->hasVideoFrame = false;
+}
+
 void cm0::setFullHdStream(bool active) {
     if (!session) return;
     if ((active || session->fullHd != FullHd::off) && session->native) {
@@ -469,6 +498,7 @@ void cm0::attachPlayer(mpv_handle* handle, bool lowQuality) {
     if (!session) return;
     auto& s = *session;
     if (auto last = readGain(s.player)) (s.hdmiAudio ? s.hdmiGain : s.localGain) = last;
+    cm0::resetCacheRecovery(true);
     s.player = handle;
     s.hdmiAudio = false;
     s.selectedAudio.clear();
@@ -497,15 +527,11 @@ bool cm0::drawVideoPlane(NVGcontext* vg, float x, float y, float w, float h, flo
     auto& s = *session;
     s.drewVideoView = true;
     if (!s.native || !s.nativeFrame || !s.fullscreen || alpha < 0.999f) return false;
-    const auto& v = s.native->viewport;
     nvgSave(vg);
-    nvgBeginPath(vg);
-    nvgFillColor(vg,nvgRGBA(0,0,0,255));
-    nvgRect(vg,x,y,w,h);
-    nvgFill(vg);
+    // The primary plane supplies black wherever KMS does not scan out video.
     nvgGlobalCompositeOperation(vg,NVG_COPY);
     nvgBeginPath(vg);
-    nvgRect(vg,x+w*v[0],y+h*v[1],w*(v[2]-v[0]),h*(v[3]-v[1]));
+    nvgRect(vg,x,y,w,h);
     nvgFillColor(vg,nvgRGBA(0,0,0,0));
     nvgFill(vg);
     nvgRestore(vg);
@@ -591,6 +617,19 @@ extern "C" int __wrap_SDL_PollEvent(SDL_Event* event) {
 
 // Follow a fresh mpv frame through its software buffer into the NanoVG texture.
 extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_render_param* params) {
+    mpv_render_frame_info info{};
+    if (session && (!session->hasVideoFrame || session->cacheRecovery.active() || session->waitForVideo))
+        mpv_render_context_get_info(ctx, {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info});
+    const bool fresh = (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+        !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
+    auto render = [&](mpv_render_param* args) {
+        int status = __real_mpv_render_context_render(ctx, args);
+        if (status >= 0 && fresh) {
+            session->hasVideoFrame = true;
+            if (session->cacheRecovery.active()) session->cacheRecovery.newFrame();
+        }
+        return status;
+    };
     if (session && session->native && session->fullscreen) {
         auto& s = *session;
         s.nativeFrame = false;
@@ -607,7 +646,7 @@ extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_ren
         std::array<mpv_render_param,16> args{};
         unsigned count = 0;
         for (auto* p=params; p->type!=MPV_RENDER_PARAM_INVALID; ++p) {
-            if (count+2 >= args.size()) return __real_mpv_render_context_render(ctx,params);
+            if (count+2 >= args.size()) return render(params);
             args[count++] = *p;
             if (p->type==MPV_RENDER_PARAM_SW_SIZE) {
                 auto* size=static_cast<const int*>(p->data);
@@ -615,17 +654,13 @@ extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_ren
             }
         }
         args[count] = {MPV_CM0_FRAME_PARAM,&sink};
-        return __real_mpv_render_context_render(ctx,args.data());
+        return render(args.data());
     }
     if (session) session->nativeFrame = false;
-    if (!session || !session->waitForVideo)
-        return __real_mpv_render_context_render(ctx, params);
-    mpv_render_frame_info info{};
-    mpv_render_context_get_info(ctx, {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info});
-    const int status = __real_mpv_render_context_render(ctx, params);
+    const int status = render(params);
+    if (!session || !session->waitForVideo) return status;
     session->renderedVideo = nullptr;
-    if (status >= 0 && (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
-        !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT))) {
+    if (status >= 0 && fresh) {
         for (auto* p = params; p->type != MPV_RENDER_PARAM_INVALID; ++p)
             if (p->type == MPV_RENDER_PARAM_SW_POINTER) session->renderedVideo = p->data;
     }
@@ -669,6 +704,7 @@ extern "C" void __wrap_SDL_GL_SwapWindow(SDL_Window* window) {
     bool presented = false;
     if (s.native) {
         if (s.drewVideo) {
+            s.display->clearVideoBackground();
             presented = s.native->show(s.rgb,width,height);
             if (!presented) {
                 cm0::retryAt720p();
@@ -693,13 +729,15 @@ extern "C" void __wrap_SDL_GL_SwapWindow(SDL_Window* window) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    std::string display = "auto", screenshot, bvid;
+    std::string display = "auto", screenshot;
+    std::function<void()> openMedia;
     std::vector<char*> args{argv[0]};
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--help") {
             std::cout << "wiliwili-cpz for CardputerZero\n"
-                         "--display auto|lcd|hdmi   --bv BV_ID   --smoke-test FILE.ppm\n"
+                         "--display auto|lcd|hdmi   --smoke-test FILE.ppm\n"
+                         "Open media: --bv BV_ID | --ep EPISODE_ID | --season SEASON_ID | --live ROOM_ID\n"
                          "Arrows: navigate   Enter: select   Esc: back   F10: quit\n";
             return 0;
         }
@@ -708,10 +746,24 @@ int main(int argc, char** argv) {
             (arg == "--display" ? display : screenshot) = argv[i];
         } else if (arg == "--bv") {
             if (++i == argc) return 2;
-            bvid = argv[i];
+            const std::string bvid = argv[i];
             if (bvid.size() != 12 || bvid.compare(0, 2, "BV") ||
                 !std::all_of(bvid.begin() + 2, bvid.end(), [](unsigned char c) { return std::isalnum(c); }))
                 return 2;
+            openMedia = [bvid] { Intent::openBV(bvid); };
+        } else if (arg == "--ep" || arg == "--season" || arg == "--live") {
+            if (++i == argc) return 2;
+            const std::string_view value(argv[i]);
+            uint64_t id = 0;
+            const auto end = value.data() + value.size();
+            const auto parsed = std::from_chars(value.data(), end, id);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || !id) return 2;
+            if (arg == "--ep") openMedia = [id] { Intent::openSeasonByEpId(id); };
+            else if (arg == "--season") openMedia = [id] { Intent::openSeasonBySeasonId(id); };
+            else {
+                if (id > std::numeric_limits<int>::max()) return 2;
+                openMedia = [id] { Intent::openLive(static_cast<int>(id)); };
+            }
         } else args.push_back(argv[i]);
     }
     if (display != "auto" && display != "lcd" && display != "hdmi") return 2;
@@ -722,7 +774,7 @@ int main(int argc, char** argv) {
         mallopt(M_MMAP_THRESHOLD, 128 * 1024);
         Session state;
         state.screenshot = screenshot;
-        state.waitForVideo = !screenshot.empty() && !bvid.empty();
+        state.waitForVideo = !screenshot.empty() && bool(openMedia);
         state.timeout = Clock::now() + std::chrono::seconds(90);
         if (screenshot.empty()) {
             state.display = std::make_unique<cm0::Display>(display);
@@ -737,7 +789,7 @@ int main(int argc, char** argv) {
         setenv("SDL_VIDEODRIVER", "offscreen", 1);
         setenv("LIBGL_DRIVERS_PATH", "/usr/lib/wiliwili-cpz/dri", 0);
         setenv("GBM_BACKENDS_PATH", "/usr/lib/wiliwili-cpz/gbm", 0);
-        const int result = runClient(static_cast<int>(args.size() - 1), args.data(), bvid);
+        const int result = runClient(static_cast<int>(args.size() - 1), args.data(), openMedia);
         session = nullptr;
         if (!screenshot.empty() && !state.saved) return 1;
         return state.reopen ? 75 : result;

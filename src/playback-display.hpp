@@ -9,6 +9,8 @@
 namespace brls { class View; }
 
 namespace cm0 {
+enum class VideoRefresh { outputChange, decoderFailure, cacheStall, replay };
+bool refreshCurrentVideo(VideoRefresh reason);
 class DanmakuStrip;
 struct RollingDanmaku {
     DanmakuStrip* strip = nullptr;
@@ -21,6 +23,8 @@ struct RollingDanmaku {
 
 RollingDanmaku rollingDanmaku(NVGcontext* vg, float x, float y, float w, float h,
                             float lineHeight, bool smartMask);
+void onCachePause(bool paused);
+void resetCacheRecovery(bool newFile = false);
 bool usingLcd();
 bool canPlayFullHd();
 void setFullHdStream(bool active);

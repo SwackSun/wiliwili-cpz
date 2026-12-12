@@ -113,7 +113,7 @@
 +                if (displayResume.value_or(AUTO_PLAY)) {
                      mpvCoreEvent.fire(MpvEventEnum::MPV_RESUME);
                      this->resume();
-@@ -939,5 +981,12 @@
+@@ -939,7 +981,15 @@
                      mpvCoreEvent.fire(MpvEventEnum::MPV_PAUSE);
                      this->pause();
 +                    // Present one frame of the replacement stream, then let mpv remain paused.
@@ -126,20 +126,41 @@
 +                displayResume.reset();
                  break;
              case MPV_EVENT_START_FILE:
-@@ -963,4 +1012,5 @@
++                cm0::resetCacheRecovery(true);
+                 // event 6: 开始加载文件
+                 brls::Logger::info("========> MPV_EVENT_START_FILE");
+@@ -963,4 +1013,5 @@
                  auto node     = (mpv_event_end_file *)event->data;
                  if (node->reason == MPV_END_FILE_REASON_ERROR) {
 +                    if (node->error == MPV_ERROR_VO_INIT_FAILED && cm0::retryAt720p()) break;
                      mpv_error_code = node->error;
                      brls::Logger::error("========> MPV ERROR: {}", mpvErrorString(node->error));
-@@ -1156,4 +1206,6 @@
+@@ -1041,4 +1092,5 @@
+                         if (!data) break;
+
++                        cm0::onCachePause(*(int *)data);
+                         if (*(int *)data) {
+                             brls::Logger::info("========> VIDEO PAUSED FOR CACHE");
+@@ -1100,4 +1152,5 @@
+                         if (data) video_paused = *(int *)data;
+                         if (video_paused) {
++                            cm0::resetCacheRecovery();
+                             brls::Logger::info("========> PAUSE");
+                             mpvCoreEvent.fire(MpvEventEnum::MPV_PAUSE);
+@@ -1114,4 +1167,5 @@
+                         if (data) video_seeking = *(int *)data;
+                         if (video_seeking) {
++                            cm0::resetCacheRecovery();
+                             brls::Logger::info("========> VIDEO SEEKING");
+                             mpvCoreEvent.fire(MpvEventEnum::LOADING_START);
+@@ -1156,4 +1210,6 @@
  void MPVCore::reset() {
      brls::Logger::debug("MPVCore::reset");
 +    resumeSteppedHdFrame = false;
 +    cm0::setFullHdStream(false);
      mpvCoreEvent.fire(MpvEventEnum::RESET);
      this->percent_pos    = 0;
-@@ -1171,4 +1223,9 @@
+@@ -1171,4 +1227,9 @@
 
  void MPVCore::setUrl(const std::string &url, const std::string &extra, const std::string &method) {
 +    if (method == "replace") {
@@ -149,7 +170,7 @@
 +    }
      brls::Logger::debug("{} Url: {}, extra: {}", method, url, extra);
      if (extra.empty()) {
-@@ -1197,5 +1254,14 @@
+@@ -1197,5 +1258,14 @@
  int64_t MPVCore::getVolume() const { return this->volume; }
 
 -void MPVCore::resume() { command_async("set", "pause", "no"); }
@@ -165,7 +186,7 @@
 +}
 
  void MPVCore::pause() { command_async("set", "pause", "yes"); }
-@@ -1245,7 +1310,9 @@
+@@ -1245,7 +1315,9 @@
 
  void MPVCore::setMirror(bool value) {
 +    const bool wasMirrored = MPVCore::VIDEO_MIRROR;
