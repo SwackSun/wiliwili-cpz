@@ -134,7 +134,7 @@
 +        auto options = VideoView::genExtraUrlParam(start, end, audios);
 +        if (v.id == cm0::maxVideoQuality && (v.width > 1280 || v.height > 720)) {
 +            cm0::setFullHdStream(true);
-+            options += ",vd=h264_v4l2m2m,vd-lavc-o=\"bcm_nv12=1,num_capture_buffers=4,num_output_buffers=4\"";
++            options += ",vd=h264_v4l2m2m,vd-lavc-o=\"bcm_nv12=1,num_capture_buffers=6,num_output_buffers=2\"";
 +        }
 +        mpv.setUrl(v.base_url, options);
 +        for (const auto& backup : v.backup_url)

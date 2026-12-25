@@ -90,7 +90,9 @@ enum class FullHd { off, playing, retryPending, retryIssued };
 
 struct Session {
     cm0::CacheRecovery cacheRecovery;
+    cm0::FullHdStall fullHdStall;
     bool hasVideoFrame = false;
+    bool buffering = false;
     FullHd fullHd = FullHd::off;
     unsigned decoderErrors = 0;
     cm0::LcdOrientation orientation;
@@ -357,8 +359,21 @@ void pollDevice() {
                 if (!s.rgb.empty()) s.display->present(s.rgb, width, height, s.orientation.edge());
             }
         }
-        if (s.fullHd == FullHd::playing && avpriv_bcm_decoder_errors() != s.decoderErrors)
-            cm0::retryAt720p();
+        if (s.fullHd == FullHd::playing && s.player && s.display->usingHdmi()) {
+            const auto& core = MPVCore::instance();
+            double audio, buffered;
+            if (avpriv_bcm_decoder_errors() != s.decoderErrors) {
+                cm0::retryAt720p();
+            } else if (!s.hasVideoFrame || core.video_paused || core.video_seeking ||
+                       core.video_stopped || core.video_eof || s.buffering ||
+                       mpv_get_property(s.player, "audio-pts", MPV_FORMAT_DOUBLE, &audio) < 0 ||
+                       mpv_get_property(s.player, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &buffered) < 0) {
+                s.fullHdStall = {};
+            } else if (s.fullHdStall.stalled(now, audio, core.playback_time, buffered)) {
+                std::clog << "HDMI 1080p clocks stalled with buffered video\n";
+                cm0::retryAt720p();
+            }
+        }
         if (s.fullHd == FullHd::retryPending) {
             s.fullHd = FullHd::retryIssued;
             if (s.display->usingHdmi()) cm0::refreshCurrentVideo(cm0::VideoRefresh::decoderFailure);
@@ -464,17 +479,22 @@ bool cm0::refreshCurrentVideo(VideoRefresh reason) {
 }
 
 void cm0::onCachePause(bool paused) {
-    if (session && session->hasVideoFrame) session->cacheRecovery.cachePaused(paused);
+    if (!session) return;
+    session->buffering = paused;
+    if (paused) session->fullHdStall = {};
+    if (session->hasVideoFrame) session->cacheRecovery.cachePaused(paused);
 }
 
 void cm0::resetCacheRecovery(bool newFile) {
     if (!session) return;
     session->cacheRecovery = {};
-    if (newFile) session->hasVideoFrame = false;
+    session->fullHdStall = {};
+    if (newFile) session->hasVideoFrame = session->buffering = false;
 }
 
 void cm0::setFullHdStream(bool active) {
     if (!session) return;
+    session->fullHdStall = {};
     if ((active || session->fullHd != FullHd::off) && session->native) {
         session->native->hide();
         session->nativeFrame = false;
@@ -636,7 +656,7 @@ extern "C" int __wrap_mpv_render_context_render(mpv_render_context* ctx, mpv_ren
         mpv_cm0_present sink{[](const mpv_cm0_frame* f) {
             auto& s = *session;
             // mpv may redraw the outgoing 720p frame while opening the hardware stream.
-            // Keep its two copy buffers free for the four capture buffers.
+            // Keep its two copy buffers free for the decoder capture buffers.
             if (s.fullHd != FullHd::off && f->width <= 1280 && f->height <= 720)
                 return 0;
             s.nativeFrame = s.native->upload(*f,s.targetWidth,s.targetHeight);

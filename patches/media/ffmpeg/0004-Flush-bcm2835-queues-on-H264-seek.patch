@@ -1,0 +1,62 @@
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -383,6 +383,51 @@
+     return ret;
+ }
+
++static void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mPriv *priv = avctx->priv_data;
++    V4L2m2mContext *s = priv->context;
++    V4L2Context *output = &s->output;
++
++    if (!s->bcm_nv12)
++        return;
++
++    av_packet_unref(&s->buf_pkt);
++    s->bcm_last_pts = AV_NOPTS_VALUE;
++    s->bcm_pts_reversals = 0;
++    s->bcm_order_failed = 0;
++    s->capture_deadline = 0;
++    s->draining = s->capture.done = output->done = 0;
++    if (!output->streamon)
++        return;
++
++    /* V4L2 stateful seek returns all compressed buffers. Leave CAPTURE
++     * running because the presenter may still own a scanned-out frame. */
++    if (ff_v4l2_context_set_status(output, VIDIOC_STREAMOFF) < 0)
++        goto fail;
++    for (int i = 0; i < output->num_buffers; i++)
++        output->buffers[i].status = V4L2BUF_AVAILABLE;
++    if (ff_v4l2_context_set_status(output, VIDIOC_STREAMON) < 0)
++        goto fail;
++
++    if (s->capture.streamon) {
++        AVFrame *frame = av_frame_alloc();
++        if (!frame)
++            goto fail;
++        /* Only retrieve pictures already completed before STREAMOFF. */
++        for (int i = 0; i < s->capture.num_buffers; i++) {
++            if (ff_v4l2_context_dequeue_frame(&s->capture, frame, 0) < 0)
++                break;
++            av_frame_unref(frame);
++        }
++        av_frame_free(&frame);
++    }
++    return;
++
++fail:
++    ff_v4l2_bcm_decoder_failed();
++}
++
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+     V4L2m2mPriv *priv = avctx->priv_data;
+@@ -422,6 +467,7 @@
+         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
++        .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
+         .bsfs           = bsf_name, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \

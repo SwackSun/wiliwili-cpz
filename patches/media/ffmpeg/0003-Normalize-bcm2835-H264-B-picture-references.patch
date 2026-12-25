@@ -1,0 +1,164 @@
+--- a/configure
++++ b/configure
+@@ -3245,7 +3245,7 @@
+ h264_rkmpp_decoder_select="h264_mp4toannexb_bsf"
+ h264_vaapi_encoder_select="atsc_a53 cbs_h264 vaapi_encode"
+ h264_v4l2m2m_decoder_deps="v4l2_m2m h264_v4l2_m2m"
+-h264_v4l2m2m_decoder_select="h264_mp4toannexb_bsf"
++h264_v4l2m2m_decoder_select="h264_mp4toannexb_bsf cbs_h264"
+ h264_v4l2m2m_encoder_deps="v4l2_m2m h264_v4l2_m2m"
+ hevc_amf_encoder_deps="amf"
+ hevc_cuvid_decoder_deps="cuvid"
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -739,8 +739,9 @@
+         return AVERROR(errno);
+     }
+
+-    /* vb2 can return success with a short queue under CMA pressure. */
+-    if (s->bcm_nv12 && ctx == &s->capture && req.count < ctx->num_buffers) {
++    /* HDMI scanout and mpv can retain four frames. Allow a five-buffer
++     * grant under CMA pressure but keep one frame available to decode. */
++    if (s->bcm_nv12 && ctx == &s->capture && req.count < FFMIN(ctx->num_buffers, 5)) {
+         av_log(logger(ctx), AV_LOG_ERROR, "bcm2835 capture granted %u of %d buffers\n",
+                req.count, ctx->num_buffers);
+         /* No buffers have been mapped yet. Release the partial queue. */
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -82,6 +82,7 @@
+     int num_output_buffers;
+     int num_capture_buffers;
+     int bcm_nv12;
++    struct CodedBitstreamContext *bcm_cbs;
+ } V4L2m2mPriv;
+
+ void ff_v4l2_bcm_decoder_failed(void);
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -27,6 +27,9 @@
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
+ #include "libavcodec/avcodec.h"
++#include "cbs.h"
++#include "cbs_h264.h"
++#include "h264.h"
+ #include "codec_internal.h"
+ #include "libavcodec/decode.h"
+
+@@ -192,15 +195,81 @@
+     return 0;
+ }
+
++/*
++ * bcm2835-codec can corrupt a non-reference B picture and return it out
++ * of order when its first short-term reference is a full MaxFrameNum
++ * behind CurrPicNum. Move the non-reference frame_num ahead by one and
++ * increase both backward differences modulo MaxFrameNum. This preserves
++ * both selected pictures. POC type 0 keeps display order independent of
++ * frame_num. Leave other list shapes and mixed access units untouched.
++ */
++static void bcm_fix_b_references(CodedBitstreamContext *cbs, AVPacket *pkt)
++{
++    CodedBitstreamH264Context *h264 = cbs->priv_data;
++    CodedBitstreamFragment au = { 0 };
++    int changed = 0;
++
++    if (ff_cbs_read_packet(cbs, &au, pkt) < 0)
++        goto done;
++    for (int i = 0; i < au.nb_units; i++) {
++        CodedBitstreamUnit *unit = &au.units[i];
++        H264RawSlice *slice;
++        H264RawSliceHeader *sh;
++        const H264RawPPS *pps;
++        const H264RawSPS *sps;
++        int mask;
++
++        if (unit->type == H264_NAL_AUD || unit->type == H264_NAL_SEI)
++            continue;
++        if (unit->type != H264_NAL_SLICE || !unit->content)
++            goto done;
++        slice = unit->content;
++        sh = &slice->header;
++        if (sh->nal_unit_header.nal_ref_idc || sh->slice_type % 5 != 1 ||
++            sh->num_ref_idx_l0_active_minus1 || sh->num_ref_idx_l1_active_minus1 ||
++            !sh->ref_pic_list_modification_flag_l0 ||
++            !sh->ref_pic_list_modification_flag_l1 ||
++            sh->rplm_l0[0].modification_of_pic_nums_idc != 0 ||
++            sh->rplm_l1[0].modification_of_pic_nums_idc != 0 ||
++            sh->rplm_l0[1].modification_of_pic_nums_idc != 3 ||
++            sh->rplm_l1[1].modification_of_pic_nums_idc != 3)
++            goto done;
++
++        pps = h264->pps[sh->pic_parameter_set_id];
++        if (!pps || !(sps = h264->sps[pps->seq_parameter_set_id]) ||
++            !sps->frame_mbs_only_flag || sps->pic_order_cnt_type != 0)
++            goto done;
++        mask = (1 << (sps->log2_max_frame_num_minus4 + 4)) - 1;
++        if (sh->rplm_l0[0].abs_diff_pic_num_minus1 != mask &&
++            sh->rplm_l1[0].abs_diff_pic_num_minus1 != mask)
++            goto done;
++
++        sh->frame_num = (sh->frame_num + 1) & mask;
++        sh->rplm_l0[0].abs_diff_pic_num_minus1 =
++            (sh->rplm_l0[0].abs_diff_pic_num_minus1 + 1) & mask;
++        sh->rplm_l1[0].abs_diff_pic_num_minus1 =
++            (sh->rplm_l1[0].abs_diff_pic_num_minus1 + 1) & mask;
++        changed = 1;
++    }
++    /* CBS rebuilds slice alignment and replaces pkt only on success. */
++    if (changed)
++        ff_cbs_write_packet(cbs, pkt, &au);
++done:
++    ff_cbs_fragment_free(&au);
++}
++
+ static int v4l2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+-    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
++    V4L2m2mPriv *priv = avctx->priv_data;
++    V4L2m2mContext *s = priv->context;
+     V4L2Context *const capture = &s->capture;
+     V4L2Context *const output = &s->output;
+     int ret;
+
+     if (!s->buf_pkt.size) {
+         ret = ff_decode_get_packet(avctx, &s->buf_pkt);
++        if (ret == 0 && priv->bcm_cbs)
++            bcm_fix_b_references(priv->bcm_cbs, &s->buf_pkt);
+         if (ret < 0) {
+             if (ret == AVERROR(EAGAIN) && s->bcm_nv12 && !capture->streamon)
+                 return ret;
+@@ -275,11 +344,21 @@
+     output->width = capture->width = avctx->coded_width;
+
+     if (priv->bcm_nv12) {
++        static const CodedBitstreamUnitType types[] = {
++            H264_NAL_SPS, H264_NAL_PPS, H264_NAL_SLICE,
++        };
+         if (avctx->codec_id != AV_CODEC_ID_H264)
+             return AVERROR(EINVAL);
+         /* A placeholder ensures bcm2835-codec sends the initial source change. */
+         output->height = capture->height = 32;
+         output->width = capture->width = 32;
++        ret = ff_cbs_init(&priv->bcm_cbs, AV_CODEC_ID_H264, avctx);
++        if (ret < 0) {
++            ff_v4l2_bcm_decoder_failed();
++            return ret;
++        }
++        priv->bcm_cbs->decompose_unit_types = types;
++        priv->bcm_cbs->nb_decompose_unit_types = FF_ARRAY_ELEMS(types);
+         s->bcm_nv12 = 1;
+     }
+
+@@ -306,7 +385,10 @@
+
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+-    return ff_v4l2_m2m_codec_end(avctx->priv_data);
++    V4L2m2mPriv *priv = avctx->priv_data;
++
++    ff_cbs_close(&priv->bcm_cbs);
++    return ff_v4l2_m2m_codec_end(priv);
+ }
+
+ #define OFFSET(x) offsetof(V4L2m2mPriv, x)
